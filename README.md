@@ -13,10 +13,18 @@ Gated DeltaNet + attention ibrida, 256 esperti di cui 8 attivi per token).
 |---|---|---|
 | 1 | Lettore GGUF (mmap), kernel Q4_K / Q6_K / Q8_K, benchmark | fatto |
 | 2 | Tokenizer BPE (pre-tokenizer qwen35), identico a llama.cpp | fatto |
-| 3 | Forward pass (DeltaNet, attention, MoE), confronto con llama.cpp | da fare |
-| 4 | Generazione e benchmark reale | da fare |
+| 3 | Forward pass (DeltaNet, attention, MoE), confronto con llama.cpp | fatto |
+| 4 | Generazione e benchmark reale | fatto (greedy) |
 | 5 | Esperti su file separati + cache + lettura diretta da SSD | da fare |
 | 6 | Server compatibile OpenAI (per opencode) | da fare |
+
+## Risultati attuali (Ryzen 7 8700G, 8 thread, solo CPU)
+
+| | LLM2EXE | llama.cpp (build 9553) |
+|---|---|---|
+| Generazione | ~15 token/s | 19,0 token/s |
+| Elaborazione prompt | ~10 token/s (un token alla volta) | 51 token/s (a blocchi) |
+| Perplexity (6 blocchi da 256) | 3,9318 | 3,9091 ± 0,34 |
 
 ## Build
 
@@ -33,6 +41,9 @@ cmd /c build.bat
 .\build\test_kernels.exe modello.gguf       # test dei kernel
 .\build\l2e_bench.exe modello.gguf 4 8 16   # banda RAM e token simulato
 .\.venv\Scripts\python.exe scripts\verify_dequant.py modello.gguf   # confronto con la libreria gguf
+.\build\l2e_run.exe modello.gguf -f prompt.txt --chat -n 200   # genera testo
+.\build\l2e_run.exe modello.gguf -f testo.txt --ppl 256 --chunks 6   # perplexity
+.\.venv\Scripts\python.exe scripts\compare_llama.py modello.gguf <bin di llama.cpp>   # confronto passo per passo
 .\build\l2e_tokenize.exe modello.gguf -f testo.txt [--decode] [--roundtrip] [--bench N]
 .\.venv\Scripts\python.exe scripts\verify_tokenizer.py modello.gguf <percorso>\llama-tokenize.exe
 ```
@@ -40,10 +51,15 @@ cmd /c build.bat
 Il testo da tokenizzare va passato con `-f` (file UTF-8): con `-p` da PowerShell
 i caratteri non ASCII arrivano nella codifica di Windows, non in UTF-8.
 
+Debug: con la variabile d'ambiente `L2E_EXACT=1` tutti i prodotti usano pesi
+dequantizzati in float e attivazioni non quantizzate (lento, serve a misurare
+il rumore della quantizzazione).
+
 ## Struttura
 
 - `src/gguf.*`: lettura del file GGUF tramite mmap
 - `src/quant.*`: (de)quantizzazione e prodotti scalari, versioni di riferimento e AVX2
+- `src/model.*`: forward pass qwen35moe (attention gated, Gated DeltaNet, MoE)
 - `src/tokenizer.*`: tokenizer BPE byte-level con pre-tokenizer qwen35
 - `src/unicode_tables.h`: categorie Unicode, generato da `scripts/gen_unicode.py`
 - `src/util.*`: fp16, timer, allocazione, PRNG
