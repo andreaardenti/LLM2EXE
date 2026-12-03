@@ -4,7 +4,9 @@
  * le versioni *_avx2 sono quelle veloci e vengono verificate contro le prime.
  */
 #include <immintrin.h>
+#include <intrin.h>
 #include <math.h>
+#include <omp.h>
 #include <stdlib.h>
 #include <string.h>
 #include "gguf.h"
@@ -199,6 +201,23 @@ static inline __m256i set_halves_epi16(int16_t lo, int16_t hi) {
     return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_set1_epi16(lo)), _mm_set1_epi16(hi), 1);
 }
 
+/* 8 minimi a 8 bit -> 16 interi a 16 bit, ognuno ripetuto due volte (m0 m0 m1 m1 ...) */
+static inline __m256i mins_dup16(const uint8_t mn[8]) {
+    __m128i v = _mm_loadl_epi64((const __m128i *)mn);
+    return _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(v, v));
+}
+
+/* Q4_K: per ogni sotto-blocco j (8 corsie) min[j] * somma delle 32 attivazioni */
+static inline __m256i q4_mins(const uint8_t mn[8], const int16_t *bsums) {
+    return _mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)bsums), mins_dup16(mn));
+}
+
+/* Q6_K: 32 * scala[k] * bsums[k], sommati a coppie su 8 corsie */
+static inline __m256i q6_corr(const int8_t *scales, const int16_t *bsums) {
+    const __m256i s = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)scales));
+    return _mm256_slli_epi32(_mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)bsums), s), 5);
+}
+
 /*
  * Idea: _mm256_maddubs_epi16 moltiplica 32 byte senza segno (pesi) per 32 byte
  * con segno (attivazioni) e somma a coppie -> 16 interi a 16 bit.
@@ -208,15 +227,12 @@ float vec_dot_q4_K_q8_K_avx2(int64_t n, const block_q4_K *x, const block_q8_K *y
     const int64_t nb = n / QK_K;
     const __m256i m4 = _mm256_set1_epi8(0xF);
     __m256 acc = _mm256_setzero_ps();
-    float summs = 0;
     for (int64_t i = 0; i < nb; i++) {
         const float d    = fp16_to_fp32(x[i].d)    * y[i].d;
         const float dmin = fp16_to_fp32(x[i].dmin) * y[i].d;
         uint8_t sc[8], mn[8];
         for (int j = 0; j < 8; j++) get_scale_min_k4(j, x[i].scales, &sc[j], &mn[j]);
-        int32_t sm = 0;
-        for (int j = 0; j < 8; j++) sm += mn[j] * (y[i].bsums[2 * j] + y[i].bsums[2 * j + 1]);
-        summs += dmin * (float)sm;
+        acc = _mm256_fnmadd_ps(_mm256_set1_ps(dmin), _mm256_cvtepi32_ps(q4_mins(mn, y[i].bsums)), acc);
 
         const uint8_t *q4 = x[i].qs;
         const int8_t  *q8 = y[i].qs;
@@ -237,7 +253,7 @@ float vec_dot_q4_K_q8_K_avx2(int64_t n, const block_q4_K *x, const block_q8_K *y
         }
         acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc);
     }
-    return hsum_ps(acc) - summs;
+    return hsum_ps(acc);
 }
 
 /*
@@ -250,7 +266,6 @@ float vec_dot_q6_K_q8_K_avx2(int64_t n, const block_q6_K *x, const block_q8_K *y
     const __m256i m4 = _mm256_set1_epi8(0xF);
     const __m256i m3 = _mm256_set1_epi8(3);
     __m256 acc = _mm256_setzero_ps();
-    float corr_total = 0;
     for (int64_t i = 0; i < nb; i++) {
         const float d = fp16_to_fp32(x[i].d) * y[i].d;
         const uint8_t *ql = x[i].ql;
@@ -258,11 +273,8 @@ float vec_dot_q6_K_q8_K_avx2(int64_t n, const block_q6_K *x, const block_q8_K *y
         const int8_t  *sc = x[i].scales;
         const int8_t  *q8 = y[i].qs;
 
-        int32_t corr = 0;
-        for (int k = 0; k < 16; k++) corr += x[i].scales[k] * y[i].bsums[k];
-        corr_total += d * 32.0f * (float)corr;
-
-        __m256i sumi = _mm256_setzero_si256();
+        /* correzione -32 * sum(scala * bsums), fatta in vettore e sottratta da sumi */
+        __m256i sumi = _mm256_sub_epi32(_mm256_setzero_si256(), q6_corr(x[i].scales, y[i].bsums));
         for (int h = 0; h < 2; h++) {
             const __m256i l0 = _mm256_loadu_si256((const __m256i *)(ql + 0));
             const __m256i l1 = _mm256_loadu_si256((const __m256i *)(ql + 32));
@@ -297,7 +309,91 @@ float vec_dot_q6_K_q8_K_avx2(int64_t n, const block_q6_K *x, const block_q8_K *y
         }
         acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc);
     }
-    return hsum_ps(acc) - corr_total;
+    return hsum_ps(acc);
+}
+
+/*
+ * Versioni "x4": una riga di pesi per 4 vettori di attivazioni. I pesi vengono
+ * scompattati (nibble, bit alti, scale) una volta sola e riusati per i 4
+ * token: nell'elaborazione del prompt e' il lavoro che domina.
+ * y[t] = y0 + t * ystride (in blocchi Q8_K).
+ */
+static void vec_dot_q4_K_q8_K_x4(int64_t n, const block_q4_K *x, const block_q8_K *y0, size_t ystride, float *out) {
+    const int64_t nb = n / QK_K;
+    const __m256i m4 = _mm256_set1_epi8(0xF);
+    __m256 acc[4] = { _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps() };
+    for (int64_t i = 0; i < nb; i++) {
+        const float dx = fp16_to_fp32(x[i].d), dminx = fp16_to_fp32(x[i].dmin);
+        uint8_t sc[8], mn[8];
+        for (int j = 0; j < 8; j++) get_scale_min_k4(j, x[i].scales, &sc[j], &mn[j]);
+        __m256i w[8], s16[8];
+        for (int j = 0; j < 4; j++) {
+            const __m256i bits = _mm256_loadu_si256((const __m256i *)(x[i].qs + 32 * j));
+            w[2 * j]     = _mm256_and_si256(bits, m4);
+            w[2 * j + 1] = _mm256_and_si256(_mm256_srli_epi16(bits, 4), m4);
+        }
+        for (int j = 0; j < 8; j++) s16[j] = _mm256_set1_epi16(sc[j]);
+        const __m256i mins16 = mins_dup16(mn);
+        for (int t = 0; t < 4; t++) {
+            const block_q8_K *y = y0 + t * ystride + i;
+            acc[t] = _mm256_fnmadd_ps(_mm256_set1_ps(dminx * y->d), _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)y->bsums), mins16)), acc[t]);
+            __m256i sumi = _mm256_setzero_si256();
+            for (int j = 0; j < 8; j++) {
+                __m256i p = _mm256_maddubs_epi16(w[j], _mm256_loadu_si256((const __m256i *)(y->qs + 32 * j)));
+                sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(p, s16[j]));
+            }
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y->d), _mm256_cvtepi32_ps(sumi), acc[t]);
+        }
+    }
+    for (int t = 0; t < 4; t++) out[t] = hsum_ps(acc[t]);
+}
+
+static void vec_dot_q6_K_q8_K_x4(int64_t n, const block_q6_K *x, const block_q8_K *y0, size_t ystride, float *out) {
+    const int64_t nb = n / QK_K;
+    const __m256i m4 = _mm256_set1_epi8(0xF);
+    const __m256i m3 = _mm256_set1_epi8(3);
+    __m256 acc[4] = { _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps() };
+    for (int64_t i = 0; i < nb; i++) {
+        const float dx = fp16_to_fp32(x[i].d);
+        const int8_t *sc = x[i].scales;
+        __m256i w[8], s16[8];
+        for (int h = 0; h < 2; h++) {
+            const uint8_t *ql = x[i].ql + 64 * h, *qh = x[i].qh + 32 * h;
+            const __m256i l0 = _mm256_loadu_si256((const __m256i *)ql);
+            const __m256i l1 = _mm256_loadu_si256((const __m256i *)(ql + 32));
+            const __m256i hb = _mm256_loadu_si256((const __m256i *)qh);
+            w[4 * h + 0] = _mm256_or_si256(_mm256_and_si256(l0, m4), _mm256_slli_epi16(_mm256_and_si256(hb, m3), 4));
+            w[4 * h + 1] = _mm256_or_si256(_mm256_and_si256(l1, m4), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hb, 2), m3), 4));
+            w[4 * h + 2] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l0, 4), m4), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hb, 4), m3), 4));
+            w[4 * h + 3] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l1, 4), m4), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hb, 6), m3), 4));
+        }
+        for (int j = 0; j < 8; j++) s16[j] = set_halves_epi16(sc[2 * j], sc[2 * j + 1]);
+        const __m256i sc16 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)sc));
+        for (int t = 0; t < 4; t++) {
+            const block_q8_K *y = y0 + t * ystride + i;
+            __m256i sumi = _mm256_sub_epi32(_mm256_setzero_si256(), _mm256_slli_epi32(_mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)y->bsums), sc16), 5));
+            for (int j = 0; j < 8; j++) {
+                __m256i p = _mm256_maddubs_epi16(w[j], _mm256_loadu_si256((const __m256i *)(y->qs + 32 * j)));
+                sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(p, s16[j]));
+            }
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y->d), _mm256_cvtepi32_ps(sumi), acc[t]);
+        }
+    }
+    for (int t = 0; t < 4; t++) out[t] = hsum_ps(acc[t]);
+}
+
+/* una riga float per 4 vettori float */
+static void vec_dot_f32_x4(int64_t n, const float *w, const float *x0, size_t xstride, float *out) {
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    const float *x1 = x0 + xstride, *x2 = x1 + xstride, *x3 = x2 + xstride;
+    for (int64_t i = 0; i < n; i += 8) {
+        const __m256 wv = _mm256_loadu_ps(w + i);
+        a0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x0 + i), a0);
+        a1 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x1 + i), a1);
+        a2 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x2 + i), a2);
+        a3 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x3 + i), a3);
+    }
+    out[0] = hsum_ps(a0); out[1] = hsum_ps(a1); out[2] = hsum_ps(a2); out[3] = hsum_ps(a3);
 }
 
 float vec_dot_f32(int64_t n, const float *x, const float *y) {
@@ -330,6 +426,112 @@ void matvec_q8(uint32_t type, const void *W, size_t row_bytes, int64_t rows, int
     } else {
         abort(); /* tipo non gestito qui */
     }
+}
+
+/*
+ * Tutti i lavori vengono spezzati in "compiti" da al piu' MM_CHUNK righe; i
+ * thread se li prendono dinamicamente. Cosi' una sola regione parallela
+ * copre molte matrici (es. gate+up di 8 esperti) e il costo di avvio dei
+ * thread si paga una volta sola.
+ */
+#define MM_CHUNK 32
+
+typedef struct { int job, r0, r1; } mm_task;
+
+static int cpu_has_avx512_vnni(void) {
+    int r[4];
+    __cpuid(r, 1);
+    if (!((r[2] >> 27) & 1)) return 0;                       /* OSXSAVE */
+    __cpuidex(r, 7, 0);
+    const int f = (r[1] >> 16) & 1, bw = (r[1] >> 30) & 1, vl = (r[1] >> 31) & 1, vnni = (r[2] >> 11) & 1;
+    if (!(f && bw && vl && vnni)) return 0;
+    return (_xgetbv(0) & 0xE6) == 0xE6;                      /* il SO salva i registri a 512 bit */
+}
+
+int quant_have_avx512(void) {
+    static int v = -1;
+    /* opzionale (L2E_AVX512=1): su Zen 4 questi kernel sono risultati piu' lenti di AVX2 */
+    if (v < 0) v = (getenv("L2E_AVX512") && atoi(getenv("L2E_AVX512"))) ? cpu_has_avx512_vnni() : 0;
+    return v;
+}
+
+static void run_task(const mm_job *j, int r0, int r1) {
+    if (quant_have_avx512() && (j->type == GGML_TYPE_Q4_K || j->type == GGML_TYPE_Q6_K)) {
+        float o4[4];
+        for (int r = r0; r < r1; r++) {
+            const uint8_t *w = j->W + (size_t)r * j->row_bytes;
+            for (int b = 0; b < j->n_tok; b += 4) {
+                const int nt = j->n_tok - b < 4 ? j->n_tok - b : 4;
+                if (j->type == GGML_TYPE_Q4_K)
+                    dot_q4_K_xN_avx512(j->cols, (const block_q4_K *)w, j->xq + b * j->xq_stride, j->xq_stride, nt, o4);
+                else
+                    dot_q6_K_xN_avx512(j->cols, (const block_q6_K *)w, j->xq + b * j->xq_stride, j->xq_stride, nt, o4);
+                for (int t = 0; t < nt; t++) j->y[(b + t) * j->y_stride + r] = o4[t];
+            }
+        }
+        return;
+    }
+    for (int r = r0; r < r1; r++) {
+        const uint8_t *w = j->W + (size_t)r * j->row_bytes;
+        int b = 0;
+        float o4[4];
+        if (j->type == GGML_TYPE_Q4_K || j->type == GGML_TYPE_Q6_K) {
+            for (; b + 4 <= j->n_tok; b += 4) {
+                if (j->type == GGML_TYPE_Q4_K)
+                    vec_dot_q4_K_q8_K_x4(j->cols, (const block_q4_K *)w, j->xq + b * j->xq_stride, j->xq_stride, o4);
+                else
+                    vec_dot_q6_K_q8_K_x4(j->cols, (const block_q6_K *)w, j->xq + b * j->xq_stride, j->xq_stride, o4);
+                for (int t = 0; t < 4; t++) j->y[(b + t) * j->y_stride + r] = o4[t];
+            }
+        } else if (j->type == GGML_TYPE_F32 && j->cols % 8 == 0) {
+            for (; b + 4 <= j->n_tok; b += 4) {
+                vec_dot_f32_x4(j->cols, (const float *)w, j->xf + b * j->xf_stride, j->xf_stride, o4);
+                for (int t = 0; t < 4; t++) j->y[(b + t) * j->y_stride + r] = o4[t];
+            }
+        }
+        for (; b < j->n_tok; b++) {
+            float v;
+            switch (j->type) {
+            case GGML_TYPE_Q4_K: v = vec_dot_q4_K_q8_K_avx2(j->cols, (const block_q4_K *)w, j->xq + b * j->xq_stride); break;
+            case GGML_TYPE_Q6_K: v = vec_dot_q6_K_q8_K_avx2(j->cols, (const block_q6_K *)w, j->xq + b * j->xq_stride); break;
+            case GGML_TYPE_F32:  v = vec_dot_f32(j->cols, (const float *)w, j->xf + b * j->xf_stride); break;
+            default: abort();
+            }
+            j->y[b * j->y_stride + r] = v;
+        }
+    }
+}
+
+void matmul_jobs(const mm_job *jobs, int n_jobs) {
+    static mm_task *tasks = NULL;
+    static int cap = 0;
+    /* righe per compito: MM_CHUNK; solo se il lavoro totale e' poco (es. il
+       router da solo, 256 righe) i compiti si fanno piu' piccoli, cosi' tutti
+       i thread hanno qualcosa da fare */
+    const int nth = omp_get_max_threads();
+    long total = 0;
+    for (int k = 0; k < n_jobs; k++) total += jobs[k].rows;
+    int c = MM_CHUNK;
+    if (total / MM_CHUNK < 2 * nth) {
+        c = (int)(total / (4 * nth));
+        if (c < 4) c = 4;
+        if (c > MM_CHUNK) c = MM_CHUNK;
+    }
+    int n = 0;
+    for (int k = 0; k < n_jobs; k++) n += (jobs[k].rows + c - 1) / c;
+    if (n > cap) { free(tasks); cap = n * 2; tasks = (mm_task *)malloc(sizeof(mm_task) * (size_t)cap); }
+    n = 0;
+    for (int k = 0; k < n_jobs; k++) {
+        for (int r = 0; r < jobs[k].rows; r += c) {
+            tasks[n].job = k;
+            tasks[n].r0 = r;
+            tasks[n].r1 = r + c < jobs[k].rows ? r + c : jobs[k].rows;
+            n++;
+        }
+    }
+    int t;
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (t = 0; t < n; t++) run_task(&jobs[tasks[t].job], tasks[t].r0, tasks[t].r1);
 }
 
 void matvec(uint32_t type, const void *W, size_t row_bytes, int64_t rows, int64_t cols,

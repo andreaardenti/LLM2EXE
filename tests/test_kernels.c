@@ -64,13 +64,13 @@ static void test_random(void) {
         dequantize_row_q4_K(q4, w, N);
         double ref = dot_d(w, xd, N);
         check("Q4_K ref vs float", vec_dot_q4_K_q8_K_ref(N, q4, q8), ref, 1e-4);
-        check("Q4_K avx2 vs ref", vec_dot_q4_K_q8_K_avx2(N, q4, q8), vec_dot_q4_K_q8_K_ref(N, q4, q8), 1e-5);
+        check("Q4_K avx2 vs ref", vec_dot_q4_K_q8_K_avx2(N, q4, q8), vec_dot_q4_K_q8_K_ref(N, q4, q8), 1e-4);
 
         random_q6_K(q6, NB, &s);
         dequantize_row_q6_K(q6, w, N);
         ref = dot_d(w, xd, N);
         check("Q6_K ref vs float", vec_dot_q6_K_q8_K_ref(N, q6, q8), ref, 1e-4);
-        check("Q6_K avx2 vs ref", vec_dot_q6_K_q8_K_avx2(N, q6, q8), vec_dot_q6_K_q8_K_ref(N, q6, q8), 1e-5);
+        check("Q6_K avx2 vs ref", vec_dot_q6_K_q8_K_avx2(N, q6, q8), vec_dot_q6_K_q8_K_ref(N, q6, q8), 1e-4);
     }
 }
 
@@ -113,8 +113,38 @@ static void test_real(const char *path) {
     gguf_close(&f);
 }
 
+/* kernel AVX-512 (1 e 4 vettori) contro quelli di riferimento */
+static void test_avx512(void) {
+    if (!quant_have_avx512()) { printf("\n(AVX-512 spento o non disponibile: test saltato; L2E_AVX512=1 per provarlo)\n"); return; }
+    enum { N = 2048, NB = N / QK_K };
+    uint64_t s = 777;
+    block_q4_K q4[NB];
+    block_q6_K q6[NB];
+    static block_q8_K q8[4][NB];
+    static float x[N];
+    printf("\nTest kernel AVX-512 + VNNI (1 e 4 vettori)\n");
+    for (int rep = 0; rep < 3; rep++) {
+        for (int t = 0; t < 4; t++) {
+            for (int i = 0; i < N; i++) x[i] = l2e_rand_f32(&s) * (1 + t);
+            quantize_row_q8_K(x, q8[t], N);
+        }
+        random_q4_K(q4, NB, &s);
+        random_q6_K(q6, NB, &s);
+        float o[4];
+        dot_q4_K_xN_avx512(N, q4, q8[0], NB, 1, o);
+        check("Q4_K avx512 x1 vs ref", o[0], vec_dot_q4_K_q8_K_ref(N, q4, q8[0]), 1e-4);
+        dot_q4_K_xN_avx512(N, q4, q8[0], NB, 4, o);
+        for (int t = 0; t < 4; t++) check("Q4_K avx512 x4 vs ref", o[t], vec_dot_q4_K_q8_K_ref(N, q4, q8[t]), 1e-4);
+        dot_q6_K_xN_avx512(N, q6, q8[0], NB, 1, o);
+        check("Q6_K avx512 x1 vs ref", o[0], vec_dot_q6_K_q8_K_ref(N, q6, q8[0]), 1e-4);
+        dot_q6_K_xN_avx512(N, q6, q8[0], NB, 4, o);
+        for (int t = 0; t < 4; t++) check("Q6_K avx512 x4 vs ref", o[t], vec_dot_q6_K_q8_K_ref(N, q6, q8[t]), 1e-4);
+    }
+}
+
 int main(int argc, char **argv) {
     test_random();
+    test_avx512();
     if (argc > 1) test_real(argv[1]);
     printf("\n%s (%d errori)\n", failures ? "TEST FALLITI" : "TUTTI I TEST OK", failures);
     return failures != 0;

@@ -68,3 +68,31 @@ void matvec(uint32_t type, const void *W, size_t row_bytes, int64_t rows, int64_
 /* Variante con x gia' quantizzato (per riusarlo su piu' matrici). */
 void matvec_q8(uint32_t type, const void *W, size_t row_bytes, int64_t rows, int64_t cols,
                const block_q8_K *xq, float *y);
+
+/*
+ * Lavoro di moltiplicazione per piu' token: per ogni riga r della matrice e
+ * ogni token b:  y[b * y_stride + r] = W[r,:] . x_b
+ * x_b e' xq + b * xq_stride (blocchi Q8_K) per pesi quantizzati, oppure
+ * xf + b * xf_stride (float) per pesi F32.
+ * Ogni riga dei pesi viene letta una volta e usata per tutti i token.
+ */
+typedef struct {
+    uint32_t          type;
+    const uint8_t    *W;
+    size_t            row_bytes;
+    int               rows, cols;
+    int               n_tok;
+    const block_q8_K *xq;  size_t xq_stride;
+    const float      *xf;  size_t xf_stride;
+    float            *y;   size_t y_stride;
+} mm_job;
+
+/* Esegue tutti i lavori in un'unica regione parallela. */
+void matmul_jobs(const mm_job *jobs, int n_jobs);
+
+/* 1 se L2E_AVX512=1 e la CPU supporta AVX-512 BW/VL + VNNI (default: spento, AVX2 e' piu' veloce su Zen 4). */
+int quant_have_avx512(void);
+
+/* kernel AVX-512 (quant_avx512.c): una riga per nt <= 4 vettori di attivazioni */
+void dot_q4_K_xN_avx512(int64_t n, const block_q4_K *x, const block_q8_K *y0, size_t ystride, int nt, float *out);
+void dot_q6_K_xN_avx512(int64_t n, const block_q6_K *x, const block_q8_K *y0, size_t ystride, int nt, float *out);

@@ -12,7 +12,9 @@ if errorlevel 1 (
 if not exist build mkdir build
 
 set CFLAGS=/nologo /O2 /Oi /arch:AVX2 /openmp /std:c17 /W3 /D_CRT_SECURE_NO_WARNINGS /Isrc /Fobuild\ /Fdbuild\
-set LIBSRC=src\gguf.c src\quant.c src\util.c src\tokenizer.c src\model.c
+rem kernel AVX-512: compilati a parte, usati solo se la CPU li supporta
+cl /nologo /O2 /Oi /arch:AVX512 /std:c17 /W3 /Isrc /c src\quant_avx512.c /Fobuild\quant_avx512.obj || exit /b 1
+set LIBSRC=src\gguf.c src\quant.c src\util.c src\tokenizer.c src\model.c build\quant_avx512.obj
 
 cl %CFLAGS% tools\l2e_inspect.c %LIBSRC% /Fe:build\l2e_inspect.exe || exit /b 1
 cl %CFLAGS% tools\l2e_dump.c    %LIBSRC% /Fe:build\l2e_dump.exe    || exit /b 1

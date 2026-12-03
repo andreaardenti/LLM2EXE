@@ -1,13 +1,41 @@
 /*
- * Forward pass di qwen35moe, un token alla volta.
+ * Forward pass di qwen35moe su blocchi di token.
  * Riferimento: llama.cpp src/models/qwen35moe.cpp e delta-net-base.cpp (MIT).
  */
+#include <immintrin.h>
 #include <math.h>
+#include <omp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "model.h"
 #include "util.h"
+
+/* ============================================================ buffer */
+
+struct model_buffers {
+    int    bpr;                          /* blocchi Q8_K per riga di n_embd */
+    float *x, *xn, *out;                 /* [B][n_embd] */
+    block_q8_K *xq;                      /* [B][bpr] */
+    float *qfull, *q;                    /* attention: [B][2*nh*hd], [B][nh*hd] */
+    float *ao;  block_q8_K *aoq;         /* uscita mixer: [B][4096] */
+    float *qkv, *conv, *z;               /* DeltaNet: [B][conv_dim], [B][conv_dim], [B][value_dim] */
+    float *beta, *alpha;                 /* [B][n_v_heads] */
+    float *att;                          /* punteggi attention: [thread][max_ctx] */
+    float *router;                       /* [B][n_expert] */
+    int   *sel, *slot_of;  float *wsel;  /* [B][n_used] */
+    int   *slot_tok;                     /* [B*n_used] */
+    block_q8_K *xe;  float *xef;         /* ingressi raccolti per esperto: [B*n_used][...] */
+    float *g, *u, *d;  block_q8_K *hq;   /* [B*n_used][ff], [B*n_used][n_embd] */
+    float *sg, *su, *sd; block_q8_K *shq;/* esperto condiviso: [B][ff], [B][n_embd] */
+    float *logits;                       /* [B][n_vocab] */
+};
+
+static void *zalloc(size_t n) {
+    void *p = l2e_alloc(n);
+    memset(p, 0, n);
+    return p;
+}
 
 /* ================================================================ caricamento */
 
@@ -27,13 +55,11 @@ static int64_t kv_int(gguf_file *f, const char *key) {
     return kv->i;
 }
 
-static void *zalloc(size_t n) {
-    void *p = l2e_alloc(n);
-    memset(p, 0, n);
-    return p;
+static int conv_dim_of(const model_config *c) {
+    return 2 * c->n_k_heads * c->head_k_dim + c->n_v_heads * c->head_v_dim;
 }
 
-model *model_load(gguf_file *f, int max_ctx) {
+model *model_load(gguf_file *f, int max_ctx, int max_batch) {
     char arch[64] = {0};
     gguf_get_str(f, "general.architecture", arch, sizeof(arch));
     if (strcmp(arch, "qwen35moe") != 0) {
@@ -105,52 +131,86 @@ model *model_load(gguf_file *f, int max_ctx) {
 
     /* cache e stati */
     m->max_ctx = max_ctx;
-    const size_t kv_dim   = (size_t)c->n_head_kv * c->head_dim;
-    const size_t conv_dim = (size_t)c->n_k_heads * c->head_k_dim * 2 + (size_t)c->n_v_heads * c->head_v_dim;
+    m->max_batch = max_batch;
+    const size_t kv_dim = (size_t)c->n_head_kv * c->head_dim;
+    const size_t cdim   = (size_t)conv_dim_of(c);
     m->k_cache    = zalloc(sizeof(float) * m->n_attn_layers * (size_t)max_ctx * kv_dim);
     m->v_cache    = zalloc(sizeof(float) * m->n_attn_layers * (size_t)max_ctx * kv_dim);
     m->ssm_state  = zalloc(sizeof(float) * m->n_rec_layers * (size_t)c->n_v_heads * c->head_v_dim * c->head_k_dim);
-    m->conv_state = zalloc(sizeof(float) * m->n_rec_layers * (size_t)(c->conv_kernel - 1) * conv_dim);
+    m->conv_state = zalloc(sizeof(float) * m->n_rec_layers * (size_t)(c->conv_kernel - 1) * cdim);
 
-    /* buffer: dimensionati sul massimo che serve */
-    const size_t big = 16384;
-    m->x      = zalloc(sizeof(float) * c->n_embd);
-    m->xn     = zalloc(sizeof(float) * c->n_embd);
-    m->out    = zalloc(sizeof(float) * c->n_embd);
-    m->tmp    = zalloc(sizeof(float) * big);
-    m->tmp2   = zalloc(sizeof(float) * big);
-    m->qkv    = zalloc(sizeof(float) * big);
-    m->z      = zalloc(sizeof(float) * big);
-    m->qfull  = zalloc(sizeof(float) * big);
-    m->att    = zalloc(sizeof(float) * (size_t)c->n_head * max_ctx);
-    m->router = zalloc(sizeof(float) * c->n_expert);
-    m->ebuf   = zalloc(sizeof(float) * big);
-    m->logits = zalloc(sizeof(float) * c->n_vocab);
-    m->xq     = zalloc(sizeof(block_q8_K) * (big / QK_K));
-    m->hq     = zalloc(sizeof(block_q8_K) * (big / QK_K));
+    /* buffer di lavoro */
+    model_buffers *b = (model_buffers *)calloc(1, sizeof(model_buffers));
+    m->b = b;
+    const size_t B = (size_t)max_batch, E = (size_t)c->n_embd;
+    const size_t BU = B * (size_t)c->n_expert_used;
+    const size_t ff = (size_t)(c->expert_ff > c->shexp_ff ? c->expert_ff : c->shexp_ff);
+    const size_t mix = (size_t)c->n_head * c->head_dim > (size_t)c->n_v_heads * c->head_v_dim
+                     ? (size_t)c->n_head * c->head_dim : (size_t)c->n_v_heads * c->head_v_dim;
+    b->bpr     = (int)(E / QK_K);
+    b->x       = zalloc(sizeof(float) * B * E);
+    b->xn      = zalloc(sizeof(float) * B * E);
+    b->out     = zalloc(sizeof(float) * B * E);
+    b->xq      = zalloc(sizeof(block_q8_K) * B * b->bpr);
+    b->qfull   = zalloc(sizeof(float) * B * 2 * (size_t)c->n_head * c->head_dim);
+    b->q       = zalloc(sizeof(float) * B * (size_t)c->n_head * c->head_dim);
+    b->ao      = zalloc(sizeof(float) * B * mix);
+    b->aoq     = zalloc(sizeof(block_q8_K) * B * (mix / QK_K));
+    b->qkv     = zalloc(sizeof(float) * B * cdim);
+    b->conv    = zalloc(sizeof(float) * B * cdim);
+    b->z       = zalloc(sizeof(float) * B * (size_t)c->n_v_heads * c->head_v_dim);
+    b->beta    = zalloc(sizeof(float) * B * (size_t)c->n_v_heads);
+    b->alpha   = zalloc(sizeof(float) * B * (size_t)c->n_v_heads);
+    b->att     = zalloc(sizeof(float) * (size_t)omp_get_max_threads() * (size_t)max_ctx);
+    b->router  = zalloc(sizeof(float) * B * (size_t)c->n_expert);
+    b->sel     = zalloc(sizeof(int) * BU);
+    b->slot_of = zalloc(sizeof(int) * BU);
+    b->wsel    = zalloc(sizeof(float) * BU);
+    b->slot_tok= zalloc(sizeof(int) * BU);
+    b->xe      = zalloc(sizeof(block_q8_K) * BU * b->bpr);
+    b->xef     = zalloc(sizeof(float) * BU * E);
+    b->g       = zalloc(sizeof(float) * BU * ff);
+    b->u       = zalloc(sizeof(float) * BU * ff);
+    b->hq      = zalloc(sizeof(block_q8_K) * BU * (ff / QK_K));
+    b->d       = zalloc(sizeof(float) * BU * E);
+    b->sg      = zalloc(sizeof(float) * B * ff);
+    b->su      = zalloc(sizeof(float) * B * ff);
+    b->shq     = zalloc(sizeof(block_q8_K) * B * (ff / QK_K));
+    b->sd      = zalloc(sizeof(float) * B * E);
+    b->logits  = zalloc(sizeof(float) * B * (size_t)c->n_vocab);
     return m;
 }
 
 void model_free(model *m) {
     if (!m) return;
+    model_buffers *b = m->b;
+    void *bufs[] = { b->x, b->xn, b->out, b->xq, b->qfull, b->q, b->ao, b->aoq, b->qkv, b->conv, b->z,
+                     b->beta, b->alpha, b->att, b->router, b->sel, b->slot_of, b->wsel, b->slot_tok,
+                     b->xe, b->xef, b->g, b->u, b->hq, b->d, b->sg, b->su, b->shq, b->sd, b->logits };
+    for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) l2e_free(bufs[i]);
+    free(b);
     l2e_free(m->k_cache); l2e_free(m->v_cache); l2e_free(m->ssm_state); l2e_free(m->conv_state);
-    l2e_free(m->x); l2e_free(m->xn); l2e_free(m->out); l2e_free(m->tmp); l2e_free(m->tmp2);
-    l2e_free(m->qkv); l2e_free(m->z); l2e_free(m->qfull); l2e_free(m->att); l2e_free(m->router);
-    l2e_free(m->ebuf); l2e_free(m->logits); l2e_free(m->xq); l2e_free(m->hq);
     free(m->layers);
     free(m);
 }
 
 void model_reset(model *m) {
     const model_config *c = &m->c;
-    const size_t conv_dim = (size_t)c->n_k_heads * c->head_k_dim * 2 + (size_t)c->n_v_heads * c->head_v_dim;
     memset(m->ssm_state, 0, sizeof(float) * m->n_rec_layers * (size_t)c->n_v_heads * c->head_v_dim * c->head_k_dim);
-    memset(m->conv_state, 0, sizeof(float) * m->n_rec_layers * (size_t)(c->conv_kernel - 1) * conv_dim);
+    memset(m->conv_state, 0, sizeof(float) * m->n_rec_layers * (size_t)(c->conv_kernel - 1) * conv_dim_of(c));
 }
 
 /* ============================================================ blocchi base */
 
 static inline const float *F(const gguf_tensor *t) { return (const float *)t->data; }
+
+const char *model_prof_names[P_COUNT] = {
+    "att proiezioni", "att nucleo", "att uscita", "DN proiezioni", "DN conv+norm", "DN ricorrenza", "DN uscita",
+    "MoE router+gruppi", "MoE gate/up", "MoE attivazione", "MoE down", "MoE somma",
+};
+
+/* cronometro delle sotto-fasi: accumula il tempo trascorso dall'ultimo PROF */
+#define PROF(i) do { double _now = l2e_time(); m->timing.sub[i] += _now - prof_t; prof_t = _now; } while (0)
 
 static void rmsnorm(float *o, const float *x, const float *w, int n, float eps) {
     double ss = 0;
@@ -163,6 +223,43 @@ static inline float silu(float x)     { return x / (1.0f + expf(-x)); }
 static inline float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
 static inline float softplus(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 
+static inline float hsum8(__m256 v) {
+    __m128 lo = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+    lo = _mm_add_ss(lo, _mm_movehdup_ps(lo));
+    return _mm_cvtss_f32(lo);
+}
+
+/* y += a * x  (n multiplo di 8) */
+static inline void axpy8(int n, float a, const float *x, float *y) {
+    const __m256 va = _mm256_set1_ps(a);
+    for (int i = 0; i < n; i += 8)
+        _mm256_storeu_ps(y + i, _mm256_fmadd_ps(va, _mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+}
+
+/* quantizza n righe da cols float in Q8_K */
+static void quant_rows(const float *x, int n, int cols, block_q8_K *xq) {
+    int r;
+    #pragma omp parallel for if (n > 4)
+    for (r = 0; r < n; r++) quantize_row_q8_K(x + (size_t)r * cols, xq + (size_t)r * (cols / QK_K), cols);
+}
+
+/* Prepara un lavoro di moltiplicazione da un tensore (e = esperto, -1 se 2D). */
+static mm_job job(const gguf_tensor *W, int e, int n_tok,
+                  const block_q8_K *xq, const float *xf, size_t x_stride, float *y, size_t y_stride) {
+    mm_job j;
+    j.type = W->type;
+    j.row_bytes = W->row_bytes;
+    j.rows = (int)W->ne[1];
+    j.cols = (int)W->ne[0];
+    j.W = W->data + (e > 0 ? (size_t)e * W->row_bytes * (size_t)W->ne[1] : 0);
+    j.n_tok = n_tok;
+    j.xq = xq;  j.xq_stride = x_stride / QK_K;
+    j.xf = xf;  j.xf_stride = x_stride;
+    j.y = y;    j.y_stride = y_stride;
+    return j;
+}
+
 /* Modalita' di debug L2E_EXACT=1: pesi dequantizzati in float, attivazioni non quantizzate. */
 static int exact_mode(void) {
     static int v = -1;
@@ -170,40 +267,27 @@ static int exact_mode(void) {
     return v;
 }
 
-static void matvec_exact(uint32_t type, const uint8_t *w, size_t row_bytes, int rows, int cols, const float *x, float *y) {
-    #pragma omp parallel
-    {
-        float *row = (float *)malloc(sizeof(float) * (size_t)cols);
+static void run_jobs(const mm_job *jobs, int n) {
+    if (!exact_mode()) { matmul_jobs(jobs, n); return; }
+    for (int k = 0; k < n; k++) {
+        const mm_job *j = &jobs[k];
         int r;
-        #pragma omp for
-        for (r = 0; r < rows; r++) {
-            dequantize_row(type, w + (size_t)r * row_bytes, row, cols);
-            double s = 0;
-            for (int i = 0; i < cols; i++) s += (double)row[i] * x[i];
-            y[r] = (float)s;
+        #pragma omp parallel
+        {
+            float *row = (float *)malloc(sizeof(float) * (size_t)j->cols);
+            #pragma omp for
+            for (r = 0; r < j->rows; r++) {
+                dequantize_row(j->type, j->W + (size_t)r * j->row_bytes, row, j->cols);
+                for (int t = 0; t < j->n_tok; t++) {
+                    const float *x = j->xf + t * j->xf_stride;
+                    double s = 0;
+                    for (int i = 0; i < j->cols; i++) s += (double)row[i] * x[i];
+                    j->y[t * j->y_stride + r] = (float)s;
+                }
+            }
+            free(row);
         }
-        free(row);
     }
-}
-
-/* y = W x. xq e' x gia' quantizzato in Q8_K (usato con pesi quantizzati). */
-static void linear(const gguf_tensor *W, const float *x, const block_q8_K *xq, float *y) {
-    if (exact_mode() && W->type != GGML_TYPE_F32)
-        matvec_exact(W->type, W->data, W->row_bytes, (int)W->ne[1], (int)W->ne[0], x, y);
-    else if (W->type == GGML_TYPE_F32)
-        matvec(W->type, W->data, W->row_bytes, (int64_t)W->ne[1], (int64_t)W->ne[0], x, y);
-    else
-        matvec_q8(W->type, W->data, W->row_bytes, (int64_t)W->ne[1], (int64_t)W->ne[0], xq, y);
-}
-
-/* Esperto e di un tensore 3D [cols, rows, n_expert] */
-static void linear_expert(const gguf_tensor *W, int e, const float *x, const block_q8_K *xq, float *y) {
-    const size_t expert_bytes = W->row_bytes * (size_t)W->ne[1];
-    const uint8_t *w = W->data + (size_t)e * expert_bytes;
-    if (exact_mode())
-        matvec_exact(W->type, w, W->row_bytes, (int)W->ne[1], (int)W->ne[0], x, y);
-    else
-        matvec_q8(W->type, w, W->row_bytes, (int64_t)W->ne[1], (int64_t)W->ne[0], xq, y);
 }
 
 /* RoPE in stile NEOX sulle prime n_rot dimensioni: coppie (i, i + n_rot/2) */
@@ -220,215 +304,345 @@ static void rope_neox(float *v, int n_rot, int pos, float base) {
 
 /* ======================================================== attention completa */
 
-static void attention(model *m, const layer_weights *L, int pos) {
+static void attention(model *m, const layer_weights *L, int n, int pos0) {
+    double prof_t = l2e_time();
     const model_config *c = &m->c;
-    const int hd = c->head_dim, nh = c->n_head, nkv = c->n_head_kv;
-    const int kv_dim = nkv * hd;
-    const int group = nh / nkv;
-    float *kc = m->k_cache + ((size_t)L->cache_idx * m->max_ctx + pos) * kv_dim;
-    float *vc = m->v_cache + ((size_t)L->cache_idx * m->max_ctx + pos) * kv_dim;
+    model_buffers *b = m->b;
+    const int E = c->n_embd, hd = c->head_dim, nh = c->n_head, nkv = c->n_head_kv;
+    const int kv_dim = nkv * hd, qf_dim = 2 * nh * hd, group = nh / nkv;
+    float *kbase = m->k_cache + (size_t)L->cache_idx * m->max_ctx * kv_dim;
+    float *vbase = m->v_cache + (size_t)L->cache_idx * m->max_ctx * kv_dim;
+    float *kc = kbase + (size_t)pos0 * kv_dim, *vc = vbase + (size_t)pos0 * kv_dim;
 
-    quantize_row_q8_K(m->xn, m->xq, c->n_embd);
-    linear(L->wq, m->xn, m->xq, m->qfull);   /* per testa: [q(256) | gate(256)] */
-    linear(L->wk, m->xn, m->xq, kc);
-    linear(L->wv, m->xn, m->xq, vc);
+    quant_rows(b->xn, n, E, b->xq);
+    mm_job jobs[3] = {
+        job(L->wq, -1, n, b->xq, b->xn, E, b->qfull, qf_dim),   /* per testa: [q | gate] */
+        job(L->wk, -1, n, b->xq, b->xn, E, kc, kv_dim),
+        job(L->wv, -1, n, b->xq, b->xn, E, vc, kv_dim),
+    };
+    run_jobs(jobs, 3);
+    PROF(P_ATT_PROJ);
 
     /* norme per testa e RoPE */
-    float *q = m->tmp;                        /* [nh][hd] */
-    for (int h = 0; h < nh; h++) {
-        rmsnorm(q + h * hd, m->qfull + h * 2 * hd, F(L->q_norm), hd, c->rms_eps);
-        rope_neox(q + h * hd, c->n_rot, pos, c->rope_base);
-    }
-    for (int h = 0; h < nkv; h++) {
-        rmsnorm(kc + h * hd, kc + h * hd, F(L->k_norm), hd, c->rms_eps);
-        rope_neox(kc + h * hd, c->n_rot, pos, c->rope_base);
+    int t;
+    #pragma omp parallel for if (n > 1)
+    for (t = 0; t < n; t++) {
+        for (int h = 0; h < nh; h++) {
+            float *qh = b->q + (size_t)t * nh * hd + h * hd;
+            rmsnorm(qh, b->qfull + (size_t)t * qf_dim + h * 2 * hd, F(L->q_norm), hd, c->rms_eps);
+            rope_neox(qh, c->n_rot, pos0 + t, c->rope_base);
+        }
+        for (int h = 0; h < nkv; h++) {
+            float *kh = kc + (size_t)t * kv_dim + h * hd;
+            rmsnorm(kh, kh, F(L->k_norm), hd, c->rms_eps);
+            rope_neox(kh, c->n_rot, pos0 + t, c->rope_base);
+        }
     }
 
+    /* attention causale: il token t vede le posizioni 0 .. pos0+t */
     const float scale = 1.0f / sqrtf((float)hd);
-    const float *kbase = m->k_cache + (size_t)L->cache_idx * m->max_ctx * kv_dim;
-    const float *vbase = m->v_cache + (size_t)L->cache_idx * m->max_ctx * kv_dim;
-    float *o = m->tmp2;                       /* [nh][hd] */
-    int h;
-    #pragma omp parallel for schedule(static)
-    for (h = 0; h < nh; h++) {
+    int idx;
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (idx = 0; idx < n * nh; idx++) {
+        const int tk = idx / nh, h = idx % nh, p = pos0 + tk;
         const int kvh = h / group;            /* GQA: 8 teste Q per ogni testa K/V */
-        const float *qh = q + h * hd;
-        float *att = m->att + (size_t)h * m->max_ctx;
+        const float *qh = b->q + (size_t)tk * nh * hd + h * hd;
+        float *att = b->att + (size_t)omp_get_thread_num() * m->max_ctx;
         float mx = -INFINITY;
-        for (int t = 0; t <= pos; t++) {
-            att[t] = vec_dot_f32(hd, qh, kbase + (size_t)t * kv_dim + kvh * hd) * scale;
-            if (att[t] > mx) mx = att[t];
+        for (int s = 0; s <= p; s++) {
+            att[s] = vec_dot_f32(hd, qh, kbase + (size_t)s * kv_dim + kvh * hd) * scale;
+            if (att[s] > mx) mx = att[s];
         }
         float sum = 0;
-        for (int t = 0; t <= pos; t++) { att[t] = expf(att[t] - mx); sum += att[t]; }
-        float *oh = o + h * hd;
+        for (int s = 0; s <= p; s++) { att[s] = expf(att[s] - mx); sum += att[s]; }
+        float *oh = b->ao + (size_t)tk * nh * hd + h * hd;
         memset(oh, 0, sizeof(float) * hd);
-        for (int t = 0; t <= pos; t++) {
-            const float p = att[t] / sum;
-            const float *vt = vbase + (size_t)t * kv_dim + kvh * hd;
-            for (int d = 0; d < hd; d++) oh[d] += p * vt[d];
-        }
-        const float *gate = m->qfull + h * 2 * hd + hd;
+        const float inv = 1.0f / sum;
+        for (int s = 0; s <= p; s++) axpy8(hd, att[s] * inv, vbase + (size_t)s * kv_dim + kvh * hd, oh);
+        const float *gate = b->qfull + (size_t)tk * qf_dim + h * 2 * hd + hd;
         for (int d = 0; d < hd; d++) oh[d] *= sigmoidf(gate[d]);
     }
 
-    quantize_row_q8_K(o, m->hq, nh * hd);
-    linear(L->wo, o, m->hq, m->out);
+    PROF(P_ATT_CORE);
+    quant_rows(b->ao, n, nh * hd, b->aoq);
+    mm_job jo = job(L->wo, -1, n, b->aoq, b->ao, (size_t)nh * hd, b->out, E);
+    run_jobs(&jo, 1);
+    PROF(P_ATT_OUT);
 }
 
 /* ============================================================ Gated DeltaNet */
 
-static void delta_net(model *m, const layer_weights *L) {
+static void delta_net(model *m, const layer_weights *L, int n) {
+    double prof_t = l2e_time();
     const model_config *c = &m->c;
-    const int dk = c->head_k_dim, dv = c->head_v_dim;
-    const int nk = c->n_k_heads, nv = c->n_v_heads;
-    const int key_dim = nk * dk, value_dim = nv * dv;
-    const int conv_dim = 2 * key_dim + value_dim;
+    model_buffers *b = m->b;
+    const int E = c->n_embd;
+    const int dk = c->head_k_dim, dv = c->head_v_dim, nk = c->n_k_heads, nv = c->n_v_heads;
+    const int key_dim = nk * dk, value_dim = nv * dv, cdim = conv_dim_of(c);
     const int K = c->conv_kernel;
 
-    quantize_row_q8_K(m->xn, m->xq, c->n_embd);
-    linear(L->wqkv, m->xn, m->xq, m->qkv);     /* [q | k | v] = 2048 + 2048 + 4096 */
-    linear(L->wgate, m->xn, m->xq, m->z);      /* gate z, 4096 */
-    float beta[64], alpha[64];
-    linear(L->ssm_beta, m->xn, m->xq, beta);
-    linear(L->ssm_alpha, m->xn, m->xq, alpha);
+    quant_rows(b->xn, n, E, b->xq);
+    mm_job jobs[4] = {
+        job(L->wqkv,      -1, n, b->xq, b->xn, E, b->qkv,   cdim),   /* [q | k | v] */
+        job(L->wgate,     -1, n, b->xq, b->xn, E, b->z,     value_dim),
+        job(L->ssm_beta,  -1, n, b->xq, b->xn, E, b->beta,  nv),
+        job(L->ssm_alpha, -1, n, b->xq, b->xn, E, b->alpha, nv),
+    };
+    run_jobs(jobs, 4);
+    PROF(P_DN_PROJ);
 
-    /* convoluzione causale (kernel 4) per canale, poi SiLU.
-       Lo stato conserva gli ultimi K-1 ingressi, dal piu' vecchio. */
-    float *cs = m->conv_state + (size_t)L->cache_idx * (K - 1) * conv_dim;
-    const float *w = F(L->ssm_conv1d);         /* [conv_dim][K] */
-    float *y = m->tmp;
-    for (int ch = 0; ch < conv_dim; ch++) {
-        float s = w[ch * K + (K - 1)] * m->qkv[ch];
-        for (int k = 0; k < K - 1; k++) s += w[ch * K + k] * cs[k * conv_dim + ch];
-        y[ch] = silu(s);
+    /* convoluzione causale per canale (kernel K) + SiLU; lo stato tiene gli
+       ultimi K-1 ingressi, dal piu' vecchio */
+    float *cs = m->conv_state + (size_t)L->cache_idx * (K - 1) * cdim;
+    const float *w = F(L->ssm_conv1d);       /* [cdim][K] */
+    /* gruppi di CB canali: dentro un gruppo si scorrono i token e, per ogni
+       token, i canali contigui in memoria */
+    enum { CB = 64 };
+    int cb;
+    #pragma omp parallel for schedule(static) if (n > 1)
+    for (cb = 0; cb < cdim / CB; cb++) {
+        float hist[16][CB];
+        const int c0 = cb * CB;
+        for (int k = 0; k < K - 1; k++) memcpy(hist[k], cs + (size_t)k * cdim + c0, sizeof(float) * CB);
+        for (int t = 0; t < n; t++) {
+            const float *xin = b->qkv + (size_t)t * cdim + c0;
+            float *yo = b->conv + (size_t)t * cdim + c0;
+            for (int c = 0; c < CB; c++) {
+                const float *wc = w + (size_t)(c0 + c) * K;
+                float s = wc[K - 1] * xin[c];
+                for (int k = 0; k < K - 1; k++) s += wc[k] * hist[k][c];
+                yo[c] = silu(s);
+            }
+            for (int k = 0; k < K - 2; k++) memcpy(hist[k], hist[k + 1], sizeof(float) * CB);
+            memcpy(hist[K - 2], xin, sizeof(float) * CB);
+        }
+        for (int k = 0; k < K - 1; k++) memcpy(cs + (size_t)k * cdim + c0, hist[k], sizeof(float) * CB);
     }
-    for (int k = 0; k < K - 2; k++) memcpy(cs + k * conv_dim, cs + (k + 1) * conv_dim, sizeof(float) * conv_dim);
-    memcpy(cs + (K - 2) * conv_dim, m->qkv, sizeof(float) * conv_dim);
-
-    float *q = y, *k = y + key_dim, *v = y + 2 * key_dim;
 
     /* normalizzazione L2 di q e k per testa */
-    for (int h = 0; h < 2 * nk; h++) {
-        float *p = y + h * dk;
-        double ss = 0;
-        for (int i = 0; i < dk; i++) ss += (double)p[i] * p[i];
-        const float inv = 1.0f / sqrtf((float)ss + c->rms_eps);
-        for (int i = 0; i < dk; i++) p[i] *= inv;
+    int t;
+    #pragma omp parallel for if (n > 1)
+    for (t = 0; t < n; t++) {
+        for (int h = 0; h < 2 * nk; h++) {
+            float *p = b->conv + (size_t)t * cdim + h * dk;
+            double ss = 0;
+            for (int i = 0; i < dk; i++) ss += (double)p[i] * p[i];
+            const float inv = 1.0f / sqrtf((float)ss + c->rms_eps);
+            for (int i = 0; i < dk; i++) p[i] *= inv;
+        }
     }
 
-    const float scale = 1.0f / sqrtf((float)dv);
+    PROF(P_DN_CONV);
+
+    /* ricorrenza: ogni testa e' indipendente; i token vanno in ordine */
+    const float scale = 1.0f / sqrtf((float)dk);
     const float *dt_bias = F(L->ssm_dt), *ssm_a = F(L->ssm_a), *norm_w = F(L->ssm_norm);
     float *S_all = m->ssm_state + (size_t)L->cache_idx * nv * dv * dk;
-    float *o_all = m->tmp2;
     int h;
     #pragma omp parallel for schedule(static)
     for (h = 0; h < nv; h++) {
         /* Teste V "a mosaico": il convertitore GGUF riordina le teste V in modo che
            la testa h usi la testa K h % nk (in HuggingFace sarebbe h / 2). */
         const int kh = h % nk;
-        const float *qh = q + kh * dk, *kh_ = k + kh * dk, *vh = v + h * dv;
-        const float b     = sigmoidf(beta[h]);
-        const float decay = expf(softplus(alpha[h] + dt_bias[h]) * ssm_a[h]);
         float *S = S_all + (size_t)h * dv * dk;  /* S[j][i]: j = valore, i = chiave */
-        float *o = o_all + h * dv;
-        for (int j = 0; j < dv; j++) {
-            float *Sj = S + (size_t)j * dk;
-            for (int i = 0; i < dk; i++) Sj[i] *= decay;                 /* oblio */
-            const float kv = vec_dot_f32(dk, Sj, kh_);                    /* cosa ricorda per k */
-            const float delta = (vh[j] - kv) * b;                         /* regola delta */
-            for (int i = 0; i < dk; i++) Sj[i] += delta * kh_[i];         /* scrittura */
-            o[j] = vec_dot_f32(dk, Sj, qh) * scale;                       /* lettura con q */
+        for (int tk = 0; tk < n; tk++) {
+            const float *row = b->conv + (size_t)tk * cdim;
+            const float *qv = row + kh * dk, *kv = row + key_dim + kh * dk, *vv = row + 2 * key_dim + h * dv;
+            const float beta  = sigmoidf(b->beta[(size_t)tk * nv + h]);
+            const float decay = expf(softplus(b->alpha[(size_t)tk * nv + h] + dt_bias[h]) * ssm_a[h]);
+            float *o = b->ao + (size_t)tk * value_dim + h * dv;
+            const __m256 vdec = _mm256_set1_ps(decay);
+            for (int j = 0; j < dv; j++) {
+                float *Sj = S + (size_t)j * dk;
+                /* lettura: quanto lo stato (dopo l'oblio) "ricorda" per la chiave k */
+                __m256 acc = _mm256_setzero_ps();
+                for (int i = 0; i < dk; i += 8) acc = _mm256_fmadd_ps(_mm256_loadu_ps(Sj + i), _mm256_loadu_ps(kv + i), acc);
+                const float delta = (vv[j] - decay * hsum8(acc)) * beta;     /* regola delta */
+                /* scrittura S = decay*S + delta*k, e lettura con q */
+                const __m256 vdel = _mm256_set1_ps(delta);
+                __m256 acq = _mm256_setzero_ps();
+                for (int i = 0; i < dk; i += 8) {
+                    __m256 s = _mm256_fmadd_ps(_mm256_loadu_ps(Sj + i), vdec, _mm256_mul_ps(vdel, _mm256_loadu_ps(kv + i)));
+                    _mm256_storeu_ps(Sj + i, s);
+                    acq = _mm256_fmadd_ps(s, _mm256_loadu_ps(qv + i), acq);
+                }
+                o[j] = hsum8(acq) * scale;
+            }
+            /* RMSNorm con gate: norm(o) * w * silu(z) */
+            double ss = 0;
+            for (int j = 0; j < dv; j++) ss += (double)o[j] * o[j];
+            const float inv = 1.0f / sqrtf((float)(ss / dv) + c->rms_eps);
+            const float *zh = b->z + (size_t)tk * value_dim + h * dv;
+            for (int j = 0; j < dv; j++) o[j] = o[j] * inv * norm_w[j] * silu(zh[j]);
         }
-        /* RMSNorm con gate: norm(o) * w * silu(z) */
-        double ss = 0;
-        for (int j = 0; j < dv; j++) ss += (double)o[j] * o[j];
-        const float inv = 1.0f / sqrtf((float)(ss / dv) + c->rms_eps);
-        const float *zh = m->z + h * dv;
-        for (int j = 0; j < dv; j++) o[j] = o[j] * inv * norm_w[j] * silu(zh[j]);
     }
 
-    quantize_row_q8_K(o_all, m->hq, value_dim);
-    linear(L->ssm_out, o_all, m->hq, m->out);
+    PROF(P_DN_REC);
+    quant_rows(b->ao, n, value_dim, b->aoq);
+    mm_job jo = job(L->ssm_out, -1, n, b->aoq, b->ao, value_dim, b->out, E);
+    run_jobs(&jo, 1);
+    PROF(P_DN_OUT);
 }
 
 /* ======================================================================= MoE */
 
-static void swiglu_expert(const gguf_tensor *G, const gguf_tensor *U, const gguf_tensor *D, int e,
-                          const float *x, const block_q8_K *xq, float *g, float *u, block_q8_K *hq, float *out) {
-    const int ff = (int)G->ne[1];
-    if (e >= 0) { linear_expert(G, e, x, xq, g); linear_expert(U, e, x, xq, u); }
-    else        { linear(G, x, xq, g);           linear(U, x, xq, u); }
-    for (int i = 0; i < ff; i++) g[i] = silu(g[i]) * u[i];
-    quantize_row_q8_K(g, hq, ff);
-    if (e >= 0) linear_expert(D, e, g, hq, out);
-    else        linear(D, g, hq, out);
-}
-
-static void moe(model *m, const layer_weights *L) {
+static void moe(model *m, const layer_weights *L, int n) {
+    double prof_t = l2e_time();
     const model_config *c = &m->c;
-    const int n = c->n_embd, ne = c->n_expert, nu = c->n_expert_used;
+    model_buffers *b = m->b;
+    const int E = c->n_embd, ne = c->n_expert, nu = c->n_expert_used, ff = c->expert_ff, sff = c->shexp_ff;
+    const int bpr = b->bpr;
 
-    /* router: softmax sui 256 esperti, si tengono gli 8 migliori e si rinormalizza */
-    linear(L->gate_inp, m->xn, NULL, m->router);
-    int   sel[64];
-    float wsel[64];
-    for (int s = 0; s < nu; s++) {
-        int best = -1;
-        for (int e = 0; e < ne; e++) {
-            int taken = 0;
-            for (int t = 0; t < s; t++) taken |= sel[t] == e;
-            if (!taken && (best < 0 || m->router[e] > m->router[best])) best = e;
+    /* 1) router + gate/up dell'esperto condiviso, per tutti i token */
+    quant_rows(b->xn, n, E, b->xq);
+    mm_job j1[3] = {
+        job(L->gate_inp,   -1, n, b->xq, b->xn, E, b->router, ne),
+        job(L->gate_shexp, -1, n, b->xq, b->xn, E, b->sg, sff),
+        job(L->up_shexp,   -1, n, b->xq, b->xn, E, b->su, sff),
+    };
+    run_jobs(j1, 3);
+    PROF(P_MOE_ROUTER);
+
+    /* 2) per token: i migliori nu esperti, pesi = softmax sui selezionati */
+    int count[1024] = {0};
+    for (int t = 0; t < n; t++) {
+        const float *r = b->router + (size_t)t * ne;
+        int *sel = b->sel + t * nu;
+        float *ws = b->wsel + t * nu;
+        for (int s = 0; s < nu; s++) {
+            int best = -1;
+            for (int e = 0; e < ne; e++) {
+                int taken = 0;
+                for (int q = 0; q < s; q++) taken |= sel[q] == e;
+                if (!taken && (best < 0 || r[e] > r[best])) best = e;
+            }
+            sel[s] = best;
+            count[best]++;
         }
-        sel[s] = best;
-    }
-    float mx = m->router[sel[0]], sum = 0;
-    for (int s = 0; s < nu; s++) { wsel[s] = expf(m->router[sel[s]] - mx); sum += wsel[s]; }
-    for (int s = 0; s < nu; s++) wsel[s] /= sum;
-
-    quantize_row_q8_K(m->xn, m->xq, n);
-    float *g = m->ebuf, *u = m->ebuf + 4096, *d = m->ebuf + 8192;
-    memset(m->out, 0, sizeof(float) * n);
-    for (int s = 0; s < nu; s++) {
-        swiglu_expert(L->gate_exps, L->up_exps, L->down_exps, sel[s], m->xn, m->xq, g, u, m->hq, d);
-        for (int i = 0; i < n; i++) m->out[i] += wsel[s] * d[i];
+        float sum = 0;
+        for (int s = 0; s < nu; s++) { ws[s] = expf(r[sel[s]] - r[sel[0]]); sum += ws[s]; }
+        for (int s = 0; s < nu; s++) ws[s] /= sum;
     }
 
-    /* esperto condiviso, pesato da sigmoid(w . x) */
-    swiglu_expert(L->gate_shexp, L->up_shexp, L->down_shexp, -1, m->xn, m->xq, g, u, m->hq, d);
-    const float sg = sigmoidf(vec_dot_f32(n, F(L->gate_inp_shexp), m->xn));
-    for (int i = 0; i < n; i++) m->out[i] += sg * d[i];
+    /* 3) raggruppa per esperto: ogni esperto attivo viene letto una volta sola
+          per tutti i token che lo usano */
+    int offset[1024], fill[1024];
+    int n_slots = 0;
+    for (int e = 0; e < ne; e++) { offset[e] = n_slots; fill[e] = 0; n_slots += count[e]; }
+    for (int t = 0; t < n; t++)
+        for (int s = 0; s < nu; s++) {
+            const int e = b->sel[t * nu + s];
+            const int slot = offset[e] + fill[e]++;
+            b->slot_of[t * nu + s] = slot;
+            b->slot_tok[slot] = t;
+        }
+    int sl;
+    #pragma omp parallel for if (n_slots > 16)
+    for (sl = 0; sl < n_slots; sl++) {
+        const int t = b->slot_tok[sl];
+        memcpy(b->xe + (size_t)sl * bpr, b->xq + (size_t)t * bpr, sizeof(block_q8_K) * bpr);
+        memcpy(b->xef + (size_t)sl * E, b->xn + (size_t)t * E, sizeof(float) * E);
+    }
+
+    static mm_job jobs[2 * 1024 + 1];
+    int nj = 0;
+    for (int e = 0; e < ne; e++) {
+        if (!count[e]) continue;
+        const size_t o = (size_t)offset[e];
+        jobs[nj++] = job(L->gate_exps, e, count[e], b->xe + o * bpr, b->xef + o * E, E, b->g + o * ff, ff);
+        jobs[nj++] = job(L->up_exps,   e, count[e], b->xe + o * bpr, b->xef + o * E, E, b->u + o * ff, ff);
+    }
+    PROF(P_MOE_ROUTER);
+    run_jobs(jobs, nj);
+    PROF(P_MOE_GATEUP);
+
+    /* 4) SwiGLU: silu(gate) * up, poi quantizzazione per la proiezione down */
+    #pragma omp parallel for if (n_slots > 16)
+    for (sl = 0; sl < n_slots; sl++) {
+        float *g = b->g + (size_t)sl * ff;
+        const float *u = b->u + (size_t)sl * ff;
+        for (int i = 0; i < ff; i++) g[i] = silu(g[i]) * u[i];
+        quantize_row_q8_K(g, b->hq + (size_t)sl * (ff / QK_K), ff);
+    }
+    int t;
+    #pragma omp parallel for if (n > 4)
+    for (t = 0; t < n; t++) {
+        float *g = b->sg + (size_t)t * sff;
+        const float *u = b->su + (size_t)t * sff;
+        for (int i = 0; i < sff; i++) g[i] = silu(g[i]) * u[i];
+        quantize_row_q8_K(g, b->shq + (size_t)t * (sff / QK_K), sff);
+    }
+
+    PROF(P_MOE_ACT);
+    /* 5) proiezioni down di tutti gli esperti attivi e di quello condiviso */
+    nj = 0;
+    for (int e = 0; e < ne; e++) {
+        if (!count[e]) continue;
+        const size_t o = (size_t)offset[e];
+        jobs[nj++] = job(L->down_exps, e, count[e], b->hq + o * (ff / QK_K), b->g + o * ff, ff, b->d + o * E, E);
+    }
+    jobs[nj++] = job(L->down_shexp, -1, n, b->shq, b->sg, sff, b->sd, E);
+    run_jobs(jobs, nj);
+    PROF(P_MOE_DOWN);
+
+    /* 6) combinazione: somma pesata degli esperti + condiviso * sigmoid(w . x) */
+    #pragma omp parallel for if (n > 4)
+    for (t = 0; t < n; t++) {
+        float *out = b->out + (size_t)t * E;
+        const float sgate = sigmoidf(vec_dot_f32(E, F(L->gate_inp_shexp), b->xn + (size_t)t * E));
+        const float *sd = b->sd + (size_t)t * E;
+        for (int i = 0; i < E; i++) out[i] = sgate * sd[i];
+        for (int s = 0; s < nu; s++)
+            axpy8(E, b->wsel[t * nu + s], b->d + (size_t)b->slot_of[t * nu + s] * E, out);
+    }
+    PROF(P_MOE_COMB);
 }
 
 /* ================================================================== forward */
 
-float *model_forward(model *m, int32_t token, int pos) {
+float *model_forward_batch(model *m, const int32_t *tokens, int n, int pos0, int logits_mode) {
     const model_config *c = &m->c;
-    const int n = c->n_embd;
-    if (pos >= m->max_ctx) { fprintf(stderr, "model: contesto pieno (%d)\n", m->max_ctx); exit(1); }
+    model_buffers *b = m->b;
+    const int E = c->n_embd;
+    if (n < 1 || n > m->max_batch) { fprintf(stderr, "model: blocco di %d token non valido\n", n); exit(1); }
+    if (pos0 + n > m->max_ctx) { fprintf(stderr, "model: contesto pieno (%d)\n", m->max_ctx); exit(1); }
 
-    dequantize_row(m->tok_embd->type, m->tok_embd->data + (size_t)token * m->tok_embd->row_bytes, m->x, n);
+    for (int t = 0; t < n; t++)
+        dequantize_row(m->tok_embd->type, m->tok_embd->data + (size_t)tokens[t] * m->tok_embd->row_bytes,
+                       b->x + (size_t)t * E, E);
 
+    int t;
     for (int il = 0; il < c->n_layer; il++) {
         const layer_weights *L = &m->layers[il];
         double t0 = l2e_time();
-        rmsnorm(m->xn, m->x, F(L->attn_norm), n, c->rms_eps);
-        if (L->is_recurrent) delta_net(m, L);
-        else                 attention(m, L, pos);
-        for (int i = 0; i < n; i++) m->x[i] += m->out[i];
+        #pragma omp parallel for if (n > 4)
+        for (t = 0; t < n; t++) rmsnorm(b->xn + (size_t)t * E, b->x + (size_t)t * E, F(L->attn_norm), E, c->rms_eps);
+        if (L->is_recurrent) delta_net(m, L, n);
+        else                 attention(m, L, n, pos0);
+        for (size_t i = 0; i < (size_t)n * E; i++) b->x[i] += b->out[i];
         double t1 = l2e_time();
         if (L->is_recurrent) m->timing.t_delta += t1 - t0; else m->timing.t_attn += t1 - t0;
 
-        rmsnorm(m->xn, m->x, F(L->post_norm), n, c->rms_eps);
-        moe(m, L);
-        for (int i = 0; i < n; i++) m->x[i] += m->out[i];
+        #pragma omp parallel for if (n > 4)
+        for (t = 0; t < n; t++) rmsnorm(b->xn + (size_t)t * E, b->x + (size_t)t * E, F(L->post_norm), E, c->rms_eps);
+        moe(m, L, n);
+        for (size_t i = 0; i < (size_t)n * E; i++) b->x[i] += b->out[i];
         m->timing.t_moe += l2e_time() - t1;
     }
 
+    if (logits_mode == LOGITS_NONE) return NULL;
     double t0 = l2e_time();
-    rmsnorm(m->xn, m->x, F(m->output_norm), n, c->rms_eps);
-    quantize_row_q8_K(m->xn, m->xq, n);
-    linear(m->output, m->xn, m->xq, m->logits);
+    const int first = logits_mode == LOGITS_LAST ? n - 1 : 0;
+    const int nl = n - first;
+    for (t = 0; t < nl; t++)
+        rmsnorm(b->xn + (size_t)t * E, b->x + (size_t)(first + t) * E, F(m->output_norm), E, c->rms_eps);
+    quant_rows(b->xn, nl, E, b->xq);
+    mm_job jo = job(m->output, -1, nl, b->xq, b->xn, E, b->logits, (size_t)c->n_vocab);
+    run_jobs(&jo, 1);
     m->timing.t_output += l2e_time() - t0;
-    return m->logits;
+    return b->logits;
+}
+
+float *model_forward(model *m, int32_t token, int pos) {
+    return model_forward_batch(m, &token, 1, pos, LOGITS_LAST);
 }

@@ -5,6 +5,8 @@
  *   -n N         token da generare (default 64)
  *   -c N         contesto massimo (default 4096)
  *   -t N         thread (default 8)
+ *   -b N         token per blocco nell'elaborazione del prompt (default 64)
+ *   --max-prompt N  tronca il prompt a N token (per benchmark confrontabili)
  *   --chat       avvolge il testo nel template di chat (senza "thinking")
  *   --dump FILE  scrive per ogni passo i top-K token con log-probabilita' (JSON lines)
  *   --top K      K per --dump (default 10)
@@ -71,10 +73,13 @@ int main(int argc, char **argv) {
         return 1;
     }
     SetConsoleOutputCP(CP_UTF8);
+    /* I thread OpenMP restano attivi tra una regione parallela e l'altra invece
+       di addormentarsi: per ogni token ci sono centinaia di regioni brevi. */
+    if (!getenv("OMP_WAIT_POLICY")) _putenv_s("OMP_WAIT_POLICY", "ACTIVE");
     const char *text = NULL;
     char *owned = NULL;
     size_t len = 0;
-    int n_gen = 64, n_ctx = 4096, threads = 8, chat = 0, topk = 10, ppl_ctx = 0, ppl_chunks = 0;
+    int n_gen = 64, n_ctx = 4096, threads = 8, chat = 0, topk = 10, ppl_ctx = 0, ppl_chunks = 0, batch = 64, max_prompt = 0;
     const char *dump_path = NULL;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "-p") && i + 1 < argc) { text = argv[++i]; len = strlen(text); }
@@ -86,6 +91,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-n") && i + 1 < argc) n_gen = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-c") && i + 1 < argc) n_ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-t") && i + 1 < argc) threads = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-b") && i + 1 < argc) batch = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--max-prompt") && i + 1 < argc) max_prompt = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--chat")) chat = 1;
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump_path = argv[++i];
         else if (!strcmp(argv[i], "--top") && i + 1 < argc) topk = atoi(argv[++i]);
@@ -100,7 +107,7 @@ int main(int argc, char **argv) {
     gguf_file f;
     if (gguf_open(&f, argv[1])) return 1;
     tokenizer *tk = tok_load(&f);
-    model *m = model_load(&f, n_ctx);
+    model *m = model_load(&f, n_ctx, batch);
     if (!tk || !m) return 1;
     fprintf(stderr, "[modello pronto in %.2f s, %d thread]\n", l2e_time() - t0, threads);
 
@@ -120,15 +127,22 @@ int main(int argc, char **argv) {
         for (int ch = 0; ch < n_chunk; ch++) {
             model_reset(m);
             const int32_t *tk_ch = toks + (size_t)ch * ppl_ctx;
-            for (int j = 0; j < ppl_ctx - 1; j++) {
-                const float *lg = model_forward(m, tk_ch[j], j);
-                if (j < first) continue;
-                double mx = lg[0];
-                for (int i = 1; i < m->c.n_vocab; i++) if (lg[i] > mx) mx = lg[i];
-                double sum = 0;
-                for (int i = 0; i < m->c.n_vocab; i++) sum += exp((double)lg[i] - mx);
-                nll += (mx + log(sum)) - lg[tk_ch[j + 1]];
-                count++;
+            for (int j0 = 0; j0 < ppl_ctx - 1; j0 += batch) {
+                const int nb = (ppl_ctx - 1 - j0) < batch ? (ppl_ctx - 1 - j0) : batch;
+                const int need = j0 + nb > first;
+                const float *all = model_forward_batch(m, tk_ch + j0, nb, j0, need ? LOGITS_ALL : LOGITS_NONE);
+                if (!need) continue;
+                for (int jj = 0; jj < nb; jj++) {
+                    const int j = j0 + jj;
+                    if (j < first) continue;
+                    const float *lg = all + (size_t)jj * m->c.n_vocab;
+                    double mx = lg[0];
+                    for (int i = 1; i < m->c.n_vocab; i++) if (lg[i] > mx) mx = lg[i];
+                    double sum = 0;
+                    for (int i = 0; i < m->c.n_vocab; i++) sum += exp((double)lg[i] - mx);
+                    nll += (mx + log(sum)) - lg[tk_ch[j + 1]];
+                    count++;
+                }
             }
             printf("[%d]%.4f ", ch + 1, exp(nll / count));
             fflush(stdout);
@@ -150,17 +164,21 @@ int main(int argc, char **argv) {
     }
     int32_t *ids = (int32_t *)malloc(sizeof(int32_t) * (plen + 16 + (size_t)n_gen));
     int n_prompt = tok_encode(tk, prompt, plen, 1, ids, (int)plen + 16);
+    if (max_prompt > 0 && n_prompt > max_prompt) n_prompt = max_prompt;
     if (n_prompt + n_gen > n_ctx) { fprintf(stderr, "prompt troppo lungo per il contesto\n"); return 1; }
 
     FILE *dump = dump_path ? fopen(dump_path, "w") : NULL;
     const int32_t eos = tok_eos(tk), im_end = tok_find(tk, "<|im_end|>");
 
-    /* elaborazione del prompt (un token alla volta, per ora) */
+    /* elaborazione del prompt a blocchi di 'batch' token */
     fwrite(prompt, 1, plen, stdout);
     fflush(stdout);
     double tp = l2e_time();
     float *logits = NULL;
-    for (int i = 0; i < n_prompt; i++) logits = model_forward(m, ids[i], i);
+    for (int i = 0; i < n_prompt; i += batch) {
+        const int nb = n_prompt - i < batch ? n_prompt - i : batch;
+        logits = model_forward_batch(m, ids + i, nb, i, i + nb == n_prompt ? LOGITS_LAST : LOGITS_NONE);
+    }
     tp = l2e_time() - tp;
     model_timing tim_prompt = m->timing;
 
@@ -180,10 +198,23 @@ int main(int argc, char **argv) {
     tg = l2e_time() - tg;
     printf("\n");
 
+    /* profilo della sola generazione */
     model_timing tt = m->timing;
+    tt.t_attn -= tim_prompt.t_attn; tt.t_delta -= tim_prompt.t_delta;
+    tt.t_moe -= tim_prompt.t_moe;   tt.t_output -= tim_prompt.t_output;
     double tot = tt.t_attn + tt.t_delta + tt.t_moe + tt.t_output;
-    (void)tim_prompt;
     fprintf(stderr, "\n[prompt: %d token in %.2f s = %.1f token/s]\n", n_prompt, tp, n_prompt / tp);
+    {
+        const model_timing *p = &tim_prompt;
+        double pt = p->t_attn + p->t_delta + p->t_moe + p->t_output;
+        fprintf(stderr, "[tempo prompt: attention %.0f%%, DeltaNet %.0f%%, MoE %.0f%%, output %.0f%%]\n",
+                100 * p->t_attn / pt, 100 * p->t_delta / pt, 100 * p->t_moe / pt, 100 * p->t_output / pt);
+        if (getenv("L2E_PROF")) {
+            fprintf(stderr, "[dettaglio prompt, ms]");
+            for (int i = 0; i < P_COUNT; i++) fprintf(stderr, " %s=%.0f", model_prof_names[i], p->sub[i] * 1e3);
+            fprintf(stderr, "\n");
+        }
+    }
     fprintf(stderr, "[generazione: %d token in %.2f s = %.1f token/s]\n", n_done, tg, n_done > 0 ? n_done / tg : 0.0);
     fprintf(stderr, "[tempo: attention %.0f%%, DeltaNet %.0f%%, MoE %.0f%%, output %.0f%%]\n",
             100 * tt.t_attn / tot, 100 * tt.t_delta / tot, 100 * tt.t_moe / tot, 100 * tt.t_output / tot);
