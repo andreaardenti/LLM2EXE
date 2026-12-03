@@ -199,6 +199,26 @@ void model_free(model *m) {
     free(m);
 }
 
+static size_t ssm_bytes(const model *m) {
+    const model_config *c = &m->c;
+    return sizeof(float) * m->n_rec_layers * (size_t)c->n_v_heads * c->head_v_dim * c->head_k_dim;
+}
+static size_t conv_bytes(const model *m) {
+    return sizeof(float) * m->n_rec_layers * (size_t)(m->c.conv_kernel - 1) * conv_dim_of(&m->c);
+}
+size_t model_rec_state_bytes(const model *m) { return ssm_bytes(m) + conv_bytes(m); }
+void model_rec_state_save(const model *m, void *dst) {
+    memcpy(dst, m->ssm_state, ssm_bytes(m));
+    memcpy((char *)dst + ssm_bytes(m), m->conv_state, conv_bytes(m));
+}
+void model_rec_state_load(model *m, const void *src) {
+    memcpy(m->ssm_state, src, ssm_bytes(m));
+    memcpy(m->conv_state, (const char *)src + ssm_bytes(m), conv_bytes(m));
+}
+size_t model_kv_bytes(const model *m) {
+    return sizeof(float) * m->n_attn_layers * (size_t)m->max_ctx * m->c.n_head_kv * m->c.head_dim;
+}
+
 void model_reset(model *m) {
     const model_config *c = &m->c;
     memset(m->ssm_state, 0, sizeof(float) * m->n_rec_layers * (size_t)c->n_v_heads * c->head_v_dim * c->head_k_dim);
@@ -325,6 +345,207 @@ static void rope_neox(float *v, int n_rot, int pos, float base) {
 
 /* ======================================================== attention completa */
 
+/* exp vettoriale (polinomio di Cephes, errore relativo ~1e-7) */
+static inline __m256 exp256(__m256 x) {
+    x = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-87.3f)), _mm256_set1_ps(88.3f));
+    __m256 fx = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    x = _mm256_fnmadd_ps(fx, _mm256_set1_ps(0.693359375f), x);
+    x = _mm256_fnmadd_ps(fx, _mm256_set1_ps(-2.12194440e-4f), x);
+    __m256 y = _mm256_set1_ps(1.9875691500e-4f);
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(1.3981999507e-3f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(8.3334519073e-3f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(4.1665795894e-2f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(1.6666665459e-1f));
+    y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(5.0000001201e-1f));
+    y = _mm256_fmadd_ps(y, _mm256_mul_ps(x, x), _mm256_add_ps(x, _mm256_set1_ps(1.0f)));
+    const __m256i e = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(fx), _mm256_set1_epi32(127)), 23);
+    return _mm256_mul_ps(y, _mm256_castsi256_ps(e));
+}
+
+/* versione semplice (una testa alla volta), usata con L2E_EXACT=1 come riferimento */
+static void attention_core_ref(model *m, int n, int pos0, const float *kbase, const float *vbase) {
+    const model_config *c = &m->c;
+    model_buffers *b = m->b;
+    const int hd = c->head_dim, nh = c->n_head, kv_dim = c->n_head_kv * hd, group = nh / c->n_head_kv;
+    const float scale = 1.0f / sqrtf((float)hd);
+    int idx;
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (idx = 0; idx < n * nh; idx++) {
+        const int tk = idx / nh, h = idx % nh, p = pos0 + tk, kvh = h / group;
+        const float *qh = b->q + (size_t)tk * nh * hd + h * hd;
+        float *att = b->att + (size_t)omp_get_thread_num() * m->max_ctx;
+        float mx = -INFINITY;
+        for (int s = 0; s <= p; s++) {
+            att[s] = vec_dot_f32(hd, qh, kbase + (size_t)s * kv_dim + kvh * hd) * scale;
+            if (att[s] > mx) mx = att[s];
+        }
+        float sum = 0;
+        for (int s = 0; s <= p; s++) { att[s] = expf(att[s] - mx); sum += att[s]; }
+        float *oh = b->ao + (size_t)tk * nh * hd + h * hd;
+        memset(oh, 0, sizeof(float) * hd);
+        const float inv = 1.0f / sum;
+        for (int s = 0; s <= p; s++) axpy8(hd, att[s] * inv, vbase + (size_t)s * kv_dim + kvh * hd, oh);
+    }
+}
+
+/*
+ * Attention "a blocchi" (stile flash attention). Un compito = una testa K/V,
+ * fino a ATT_TQ token (cioe' ATT_TQ * 8 righe di query, perche' 8 teste Q
+ * condividono la stessa testa K/V) e un intervallo di posizioni. Ogni riga di
+ * K e V si legge una volta per compito e serve a tutte le righe di query.
+ * Softmax "online": massimo e somma si aggiornano blocco per blocco, cosi' non
+ * serve tenere tutti i punteggi. Se i token sono pochi (generazione), le
+ * posizioni si dividono in pezzi su piu' thread e i risultati si uniscono.
+ */
+#define ATT_TQ 8      /* token per compito */
+#define ATT_SC 64     /* posizioni per blocco interno */
+#define ATT_MAXR (ATT_TQ * 16)
+
+typedef struct { int kvh, t0, t1, s0, s1; } att_task;
+
+static void attention_core(model *m, int n, int pos0, const float *kbase, const float *vbase) {
+    const model_config *c = &m->c;
+    model_buffers *b = m->b;
+    const int hd = c->head_dim, nh = c->n_head, nkv = c->n_head_kv, kv_dim = nkv * hd, group = nh / nkv;
+    const float scale = 1.0f / sqrtf((float)hd);
+    const int tq = n < ATT_TQ ? n : ATT_TQ;
+    const int n_tiles = (n + tq - 1) / tq;
+    const int nth = omp_get_max_threads();
+    const int max_pos = pos0 + n;                       /* posizioni 0 .. max_pos-1 */
+    /* pezzi di posizioni: abbastanza compiti per tutti i thread, ma non pezzi minuscoli */
+    int n_chunks = 1;
+    if (n_tiles * nkv < 2 * nth) {
+        n_chunks = (2 * nth + n_tiles * nkv - 1) / (n_tiles * nkv);
+        const int lim = (max_pos + 255) / 256;
+        if (n_chunks > lim) n_chunks = lim;
+        if (n_chunks < 1) n_chunks = 1;
+    }
+    const int n_tasks = n_tiles * nkv * n_chunks;
+    const int R = tq * group;                           /* righe per compito */
+    static float *part = NULL;                          /* [task][R][hd] + [task][R] m, l */
+    static size_t part_cap = 0;
+    const size_t need = (size_t)n_tasks * R * (hd + 2);
+    if (need > part_cap) { l2e_free(part); part = (float *)l2e_alloc(sizeof(float) * need); part_cap = need; }
+    float *pm = part + (size_t)n_tasks * R * hd, *pl = pm + (size_t)n_tasks * R;
+
+    int task;
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (task = 0; task < n_tasks; task++) {
+        const int ch = task % n_chunks, rest = task / n_chunks;
+        const int kvh = rest % nkv, tile = rest / nkv;
+        const int t0 = tile * tq, t1 = t0 + tq < n ? t0 + tq : n;
+        const int nr = (t1 - t0) * group;
+        const int end = pos0 + t1;                      /* posizioni viste dall'ultimo token del gruppo */
+        const int s0 = (int)((long long)end * ch / n_chunks), s1 = (int)((long long)end * (ch + 1) / n_chunks);
+        float *O = part + (size_t)task * R * hd, *M = pm + (size_t)task * R, *Lr = pl + (size_t)task * R;
+        const float *Q[ATT_MAXR];
+        int lim[ATT_MAXR];
+        for (int r = 0; r < nr; r++) {
+            const int t = t0 + r / group, h = kvh * group + r % group;
+            Q[r] = b->q + (size_t)t * nh * hd + h * hd;
+            lim[r] = pos0 + t + 1;                      /* posizioni valide: s < lim */
+            M[r] = -INFINITY; Lr[r] = 0;
+        }
+        memset(O, 0, sizeof(float) * nr * hd);
+        float S[ATT_MAXR][ATT_SC];
+
+        for (int sb = s0; sb < s1; sb += ATT_SC) {
+            const int se = sb + ATT_SC < s1 ? sb + ATT_SC : s1, ns = se - sb;
+            /* 1) punteggi q.k: 4 righe x 2 posizioni alla volta */
+            for (int s = 0; s < ns; s += 2) {
+                const float *k0 = kbase + (size_t)(sb + s) * kv_dim + kvh * hd;
+                const float *k1 = s + 1 < ns ? k0 + kv_dim : k0;
+                for (int r = 0; r < nr; r += 4) {
+                    __m256 a[4][2];
+                    for (int i = 0; i < 4; i++) a[i][0] = a[i][1] = _mm256_setzero_ps();
+                    for (int d = 0; d < hd; d += 8) {
+                        const __m256 kv0 = _mm256_loadu_ps(k0 + d), kv1 = _mm256_loadu_ps(k1 + d);
+                        for (int i = 0; i < 4; i++) {
+                            const __m256 q = _mm256_loadu_ps(Q[r + i] + d);
+                            a[i][0] = _mm256_fmadd_ps(q, kv0, a[i][0]);
+                            a[i][1] = _mm256_fmadd_ps(q, kv1, a[i][1]);
+                        }
+                    }
+                    for (int i = 0; i < 4; i++) {
+                        S[r + i][s] = hsum8(a[i][0]) * scale;
+                        if (s + 1 < ns) S[r + i][s + 1] = hsum8(a[i][1]) * scale;
+                    }
+                }
+            }
+            /* 2) softmax online per riga; posizioni oltre il limite (causale) = 0 */
+            for (int r = 0; r < nr; r++) {
+                int nv = lim[r] - sb;
+                if (nv > ns) nv = ns;
+                if (nv <= 0) { memset(S[r], 0, sizeof(float) * ns); continue; }
+                float mx = S[r][0];
+                for (int s = 1; s < nv; s++) if (S[r][s] > mx) mx = S[r][s];
+                const float mnew = mx > M[r] ? mx : M[r];
+                if (mnew > M[r] && Lr[r] > 0) {
+                    const float corr = expf(M[r] - mnew);
+                    Lr[r] *= corr;
+                    const __m256 vc = _mm256_set1_ps(corr);
+                    float *o = O + (size_t)r * hd;
+                    for (int d = 0; d < hd; d += 8) _mm256_storeu_ps(o + d, _mm256_mul_ps(vc, _mm256_loadu_ps(o + d)));
+                }
+                M[r] = mnew;
+                const __m256 vm = _mm256_set1_ps(mnew);
+                __m256 acc = _mm256_setzero_ps();
+                int s = 0;
+                for (; s + 8 <= nv; s += 8) {
+                    const __m256 p = exp256(_mm256_sub_ps(_mm256_loadu_ps(S[r] + s), vm));
+                    _mm256_storeu_ps(S[r] + s, p);
+                    acc = _mm256_add_ps(acc, p);
+                }
+                float sum = hsum8(acc);
+                for (; s < nv; s++) { S[r][s] = expf(S[r][s] - mnew); sum += S[r][s]; }
+                for (s = nv; s < ns; s++) S[r][s] = 0;
+                Lr[r] += sum;
+            }
+            /* 3) O += P V: 2 righe x 32 dimensioni alla volta */
+            for (int r = 0; r < nr; r += 2) {
+                for (int d = 0; d < hd; d += 32) {
+                    float *o0 = O + (size_t)r * hd + d, *o1 = o0 + hd;
+                    __m256 a0[4], a1[4];
+                    for (int i = 0; i < 4; i++) { a0[i] = _mm256_loadu_ps(o0 + 8 * i); a1[i] = _mm256_loadu_ps(o1 + 8 * i); }
+                    for (int s = 0; s < ns; s++) {
+                        const float *v = vbase + (size_t)(sb + s) * kv_dim + kvh * hd + d;
+                        const __m256 p0 = _mm256_set1_ps(S[r][s]), p1 = _mm256_set1_ps(S[r + 1][s]);
+                        for (int i = 0; i < 4; i++) {
+                            const __m256 vv = _mm256_loadu_ps(v + 8 * i);
+                            a0[i] = _mm256_fmadd_ps(p0, vv, a0[i]);
+                            a1[i] = _mm256_fmadd_ps(p1, vv, a1[i]);
+                        }
+                    }
+                    for (int i = 0; i < 4; i++) { _mm256_storeu_ps(o0 + 8 * i, a0[i]); _mm256_storeu_ps(o1 + 8 * i, a1[i]); }
+                }
+            }
+        }
+    }
+
+    /* unione dei pezzi: O = sum_c O_c e^(m_c - M) / sum_c l_c e^(m_c - M) */
+    int rr;
+    #pragma omp parallel for if (n > 1)
+    for (rr = 0; rr < n * nh; rr++) {
+        const int t = rr / nh, h = rr % nh, kvh = h / group, tile = t / tq;
+        const int r = (t - tile * tq) * group + h % group;
+        const int base = (tile * nkv + kvh) * n_chunks;
+        float Mx = -INFINITY;
+        for (int ch = 0; ch < n_chunks; ch++) if (pl[(size_t)(base + ch) * R + r] > 0 && pm[(size_t)(base + ch) * R + r] > Mx) Mx = pm[(size_t)(base + ch) * R + r];
+        float *out = b->ao + (size_t)t * nh * hd + h * hd;
+        memset(out, 0, sizeof(float) * hd);
+        float Ls = 0;
+        for (int ch = 0; ch < n_chunks; ch++) {
+            const size_t k = (size_t)(base + ch) * R + r;
+            if (pl[k] <= 0) continue;
+            const float w = expf(pm[k] - Mx);
+            Ls += pl[k] * w;
+            axpy8(hd, w, part + k * hd, out);
+        }
+        const __m256 inv = _mm256_set1_ps(1.0f / Ls);
+        for (int d = 0; d < hd; d += 8) _mm256_storeu_ps(out + d, _mm256_mul_ps(inv, _mm256_loadu_ps(out + d)));
+    }
+}
+
 static void attention(model *m, const layer_weights *L, int n, int pos0) {
     double prof_t = l2e_time();
     const model_config *c = &m->c;
@@ -361,28 +582,19 @@ static void attention(model *m, const layer_weights *L, int n, int pos0) {
     }
 
     /* attention causale: il token t vede le posizioni 0 .. pos0+t */
-    const float scale = 1.0f / sqrtf((float)hd);
-    int idx;
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (idx = 0; idx < n * nh; idx++) {
-        const int tk = idx / nh, h = idx % nh, p = pos0 + tk;
-        const int kvh = h / group;            /* GQA: 8 teste Q per ogni testa K/V */
-        const float *qh = b->q + (size_t)tk * nh * hd + h * hd;
-        float *att = b->att + (size_t)omp_get_thread_num() * m->max_ctx;
-        float mx = -INFINITY;
-        for (int s = 0; s <= p; s++) {
-            att[s] = vec_dot_f32(hd, qh, kbase + (size_t)s * kv_dim + kvh * hd) * scale;
-            if (att[s] > mx) mx = att[s];
+    static int att_ref = -1;   /* L2E_ATT_REF=1: nucleo semplice, per confronto */
+    if (att_ref < 0) att_ref = getenv("L2E_ATT_REF") ? atoi(getenv("L2E_ATT_REF")) : 0;
+    if (exact_mode() || att_ref) attention_core_ref(m, n, pos0, kbase, vbase);
+    else              attention_core(m, n, pos0, kbase, vbase);
+    /* uscita per il gate: o * sigmoid(gate) */
+    #pragma omp parallel for if (n > 1)
+    for (t = 0; t < n; t++)
+        for (int h = 0; h < nh; h++) {
+            float *oh = b->ao + (size_t)t * nh * hd + h * hd;
+            const float *gate = b->qfull + (size_t)t * qf_dim + h * 2 * hd + hd;
+            for (int d = 0; d < hd; d++) oh[d] *= sigmoidf(gate[d]);
         }
-        float sum = 0;
-        for (int s = 0; s <= p; s++) { att[s] = expf(att[s] - mx); sum += att[s]; }
-        float *oh = b->ao + (size_t)tk * nh * hd + h * hd;
-        memset(oh, 0, sizeof(float) * hd);
-        const float inv = 1.0f / sum;
-        for (int s = 0; s <= p; s++) axpy8(hd, att[s] * inv, vbase + (size_t)s * kv_dim + kvh * hd, oh);
-        const float *gate = b->qfull + (size_t)tk * qf_dim + h * 2 * hd + hd;
-        for (int d = 0; d < hd; d++) oh[d] *= sigmoidf(gate[d]);
-    }
+    (void)group;
 
     PROF(P_ATT_CORE);
     quant_rows(b->ao, n, nh * hd, b->aoq);

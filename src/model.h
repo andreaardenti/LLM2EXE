@@ -81,6 +81,16 @@ void   model_free(model *m);
 void   model_reset(model *m);
 
 /*
+ * Stato di una conversazione = cache K/V (per posizione) + stati ricorrenti
+ * DeltaNet (ssm + conv, dimensione fissa). Gli stati ricorrenti non si possono
+ * "accorciare": per tornare a una posizione precedente serve una copia salvata.
+ */
+size_t model_rec_state_bytes(const model *m);
+void   model_rec_state_save(const model *m, void *dst);
+void   model_rec_state_load(model *m, const void *src);
+size_t model_kv_bytes(const model *m);   /* byte di k_cache (uguale per v_cache) */
+
+/*
  * Elabora n token (n <= max_batch) alle posizioni pos0 .. pos0+n-1.
  * logits_mode: LOGITS_LAST -> ritorna n_vocab float per l'ultimo token;
  *              LOGITS_ALL  -> ritorna n * n_vocab float; LOGITS_NONE -> NULL.

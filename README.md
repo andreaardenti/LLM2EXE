@@ -16,7 +16,7 @@ Gated DeltaNet + attention ibrida, 256 esperti di cui 8 attivi per token).
 | 3 | Forward pass (DeltaNet, attention, MoE), confronto con llama.cpp | fatto |
 | 4 | Generazione e benchmark reale | fatto (greedy) |
 | 5 | Esperti su file separati + cache + lettura diretta da SSD | fatto |
-| 6 | Server compatibile OpenAI (per opencode) | da fare |
+| 6 | Server compatibile OpenAI (per opencode) | fatto |
 
 ## Risultati attuali (Ryzen 7 8700G, solo CPU)
 
@@ -78,8 +78,62 @@ Windows: se il GGUF ne esce (es. dopo aver usato molta RAM), il primo passaggio
 lo rilegge dal disco a pagine da 4 KB ed e' molto piu' lento. Con il file
 esperti questo non succede.
 
-## Build
+## Server per opencode (fase 6)
 
+```powershell
+.\build\l2e_server.exe modello.gguf --port 8091 -c 65536 --name qwen3.6-35b-a3b
+# con gli esperti dall'SSD:
+.\build\l2e_server.exe modello.gguf --port 8091 -c 65536 --experts experts\modello.l2ex --cache 8
+```
+
+API compatibile OpenAI: `GET /v1/models`, `POST /v1/chat/completions`
+(streaming SSE o risposta unica, `tools` / `tool_calls`, `reasoning_content`,
+`chat_template_kwargs.enable_thinking`, `temperature`, `top_p`, `top_k`,
+`min_p`, `presence_penalty`, `max_tokens`, `seed`, `stream_options.include_usage`).
+
+- **Template**: quello Jinja del GGUF riscritto in C (`src/chat.c`); identico
+  a llama-server su 8 casi (`scripts\compare_template.py`), compresi cicli di
+  strumenti e testo Unicode.
+- **Chiamate a strumenti**: il modello scrive `<tool_call><function=...>
+  <parameter=...>`; il server le converte in `tool_calls` OpenAI, con i tipi dei
+  parametri presi dallo schema dello strumento.
+- **Riuso del prompt**: ogni richiesta riparte dal punto piu' lungo gia'
+  calcolato. Gli stati DeltaNet non si possono riavvolgere, quindi se ne salva
+  una copia (63 MB) alla fine del prompt di sistema e all'inizio di ogni
+  risposta. `--slots 2` (default) tiene due conversazioni: quella principale e
+  le richieste brevi di opencode (titoli) non si cancellano a vicenda.
+- Le richieste si servono una alla volta.
+
+Prova con opencode (in WSL, rete `mirrored`): basta aggiungere un provider
+
+```json
+"llm2exe": {
+  "npm": "@ai-sdk/openai-compatible",
+  "options": { "baseURL": "http://localhost:8091/v1", "apiKey": "local" },
+  "models": { "qwen3.6-35b-a3b": { "tool_call": true, "limit": { "context": 65536, "output": 16384 } } }
+}
+```
+
+Sessione reale di opencode (scrive un file e lo esegue con `bash`):
+
+| Richiesta | Prompt | Riusati | Tempo prompt | Risposta |
+|---|---|---|---|---|
+| 1a (prompt di sistema di opencode) | 9990 token | 0 | 104,6 s (95,5 t/s) | 16,5 t/s |
+| 2a (dopo `write`) | 10140 | 10119 | 0,3 s | 17,7 t/s |
+| 3a (dopo `bash`) | 10215 | 10135 | 1,0 s | 17,7 t/s |
+
+`scripts\test_server.py` prova le richieste principali (anche contro llama-server).
+
+### Attention su contesti lunghi
+
+Il nucleo dell'attention lavora a blocchi (stile flash attention): le 8 teste
+Q che condividono una testa K/V e piu' token insieme, contro blocchi di 64
+posizioni, con softmax "online" ed `exp` vettoriale. In generazione le
+posizioni si dividono tra i thread. Con 10.000 token di contesto: prompt da 50
+a 95,6 token/s, generazione da 13,9 a 18,5 token/s. `L2E_ATT_REF=1` usa il
+nucleo semplice (stesse log-probabilita' a 4 decimali).
+
+## Build
 Richiede Visual Studio Build Tools 2022 (compilatore `cl`).
 
 ```powershell
@@ -119,9 +173,11 @@ Altre variabili:
 - `src/quant.*`: (de)quantizzazione e prodotti scalari, versioni di riferimento e AVX2
 - `src/model.*`: forward pass qwen35moe (attention gated, Gated DeltaNet, MoE)
 - `src/expert_store.*`: file esperti, cache LRU, letture asincrone dall'SSD, prefetch
+- `src/json.*`: parser e scrittura JSON
+- `src/chat.*`: template di chat Qwen3.5/3.6 e lettura di ragionamento e chiamate a strumenti
 - `src/tokenizer.*`: tokenizer BPE byte-level con pre-tokenizer qwen35
 - `src/unicode_tables.h`: categorie Unicode, generato da `scripts/gen_unicode.py`
 - `src/util.*`: fp16, timer, allocazione, PRNG
-- `tools/`: inspect, dump, bench, run, tokenize, split (crea il file esperti)
-- `tests/`: test dei kernel
+- `tools/`: inspect, dump, bench, run, tokenize, split (crea il file esperti), server
+- `tests/`: test dei kernel e del template di chat
 - `scripts/`: verifica in Python
