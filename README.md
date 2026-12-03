@@ -1,0 +1,45 @@
+# LLM2EXE
+
+Motore di inferenza in C per modelli MoE in formato GGUF, pensato per far girare
+modelli più grandi della RAM o della VRAM, caricando gli esperti dal disco solo
+quando servono.
+
+Primo modello di riferimento: `Qwen3.6-35B-A3B` (architettura `qwen35moe`:
+Gated DeltaNet + attention ibrida, 256 esperti di cui 8 attivi per token).
+
+## Stato
+
+| Fase | Contenuto | Stato |
+|---|---|---|
+| 1 | Lettore GGUF (mmap), kernel Q4_K / Q6_K / Q8_K, benchmark | fatto |
+| 2 | Tokenizer BPE | da fare |
+| 3 | Forward pass (DeltaNet, attention, MoE), confronto con llama.cpp | da fare |
+| 4 | Generazione e benchmark reale | da fare |
+| 5 | Esperti su file separati + cache + lettura diretta da SSD | da fare |
+| 6 | Server compatibile OpenAI (per opencode) | da fare |
+
+## Build
+
+Richiede Visual Studio Build Tools 2022 (compilatore `cl`).
+
+```powershell
+cmd /c build.bat
+```
+
+## Strumenti
+
+```powershell
+.\build\l2e_inspect.exe modello.gguf        # metadati e ripartizione dei byte
+.\build\test_kernels.exe modello.gguf       # test dei kernel
+.\build\l2e_bench.exe modello.gguf 4 8 16   # banda RAM e token simulato
+.\.venv\Scripts\python.exe scripts\verify_dequant.py modello.gguf   # confronto con la libreria gguf
+```
+
+## Struttura
+
+- `src/gguf.*`: lettura del file GGUF tramite mmap
+- `src/quant.*`: (de)quantizzazione e prodotti scalari, versioni di riferimento e AVX2
+- `src/util.*`: fp16, timer, allocazione, PRNG
+- `tools/`: inspect, dump, bench
+- `tests/`: test dei kernel
+- `scripts/`: verifica in Python

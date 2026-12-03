@@ -1,0 +1,15 @@
+# Modelli e dati pesanti
+*.gguf
+*.bin
+experts/
+
+# Build
+build/
+*.obj
+*.exe
+*.pdb
+*.ilk
+
+# Python
+.venv/
+__pycache__/

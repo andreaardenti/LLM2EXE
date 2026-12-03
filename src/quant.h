@@ -1,0 +1,70 @@
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+/*
+ * Formati di quantizzazione "K" di ggml. Ogni super-blocco contiene QK_K = 256 pesi.
+ *
+ * Q4_K (4,5 bit/peso): 8 sotto-blocchi da 32 pesi.
+ *     peso = d * scala[s] * q - dmin * min[s],  q in 0..15, scala/min a 6 bit
+ * Q6_K (6,56 bit/peso): 16 sotto-blocchi da 16 pesi.
+ *     peso = d * scala[s] * q,                  q in -32..31, scala int8
+ * Q8_K: formato delle ATTIVAZIONI (non dei pesi). Il vettore di ingresso viene
+ *     quantizzato a 8 bit una volta, poi i prodotti scalari si fanno in interi:
+ *     e' molto piu' veloce che dequantizzare i pesi in float.
+ */
+#define QK_K 256
+
+typedef struct {
+    uint16_t d;            /* fp16: scala delle scale */
+    uint16_t dmin;         /* fp16: scala dei minimi */
+    uint8_t  scales[12];   /* 8 scale + 8 minimi a 6 bit, impacchettati */
+    uint8_t  qs[QK_K / 2]; /* 256 valori a 4 bit */
+} block_q4_K;
+
+typedef struct {
+    uint8_t  ql[QK_K / 2]; /* 4 bit bassi */
+    uint8_t  qh[QK_K / 4]; /* 2 bit alti */
+    int8_t   scales[QK_K / 16];
+    uint16_t d;            /* fp16 */
+} block_q6_K;
+
+typedef struct {
+    float    d;
+    int8_t   qs[QK_K];
+    int16_t  bsums[QK_K / 16]; /* somme di gruppi da 16: servono per i minimi */
+} block_q8_K;
+
+_Static_assert(sizeof(block_q4_K) == 144, "block_q4_K");
+_Static_assert(sizeof(block_q6_K) == 210, "block_q6_K");
+_Static_assert(sizeof(block_q8_K) == 292, "block_q8_K");
+
+/* Dequantizzazione di una riga di k elementi in float (k multiplo del blocco). */
+void dequantize_row_q4_K(const block_q4_K *x, float *y, int64_t k);
+void dequantize_row_q6_K(const block_q6_K *x, float *y, int64_t k);
+void dequantize_row_q8_K(const block_q8_K *x, float *y, int64_t k);
+/* Dispatch per tipo ggml (F32, F16, BF16, Q4_K, Q6_K). 0 = ok */
+int  dequantize_row(uint32_t type, const void *src, float *dst, int64_t k);
+
+/* Quantizza un vettore di attivazioni in Q8_K (k multiplo di 256). */
+void quantize_row_q8_K(const float *x, block_q8_K *y, int64_t k);
+
+/* Prodotti scalari peso(riga) . attivazione(Q8_K), n = numero di elementi. */
+float vec_dot_q4_K_q8_K_ref (int64_t n, const block_q4_K *x, const block_q8_K *y);
+float vec_dot_q6_K_q8_K_ref (int64_t n, const block_q6_K *x, const block_q8_K *y);
+float vec_dot_q4_K_q8_K_avx2(int64_t n, const block_q4_K *x, const block_q8_K *y);
+float vec_dot_q6_K_q8_K_avx2(int64_t n, const block_q6_K *x, const block_q8_K *y);
+float vec_dot_f32(int64_t n, const float *x, const float *y);
+
+/*
+ * Prodotto matrice-vettore: y[r] = W[r,:] . x  per r in [0, rows).
+ * W e' nel formato del file (Q4_K, Q6_K, F32), una riga ogni row_bytes byte.
+ * x e' in float: viene quantizzato in Q8_K internamente se serve.
+ * Parallelizzato sulle righe con OpenMP.
+ */
+void matvec(uint32_t type, const void *W, size_t row_bytes, int64_t rows, int64_t cols,
+            const float *x, float *y);
+
+/* Variante con x gia' quantizzato (per riusarlo su piu' matrici). */
+void matvec_q8(uint32_t type, const void *W, size_t row_bytes, int64_t rows, int64_t cols,
+               const block_q8_K *xq, float *y);
