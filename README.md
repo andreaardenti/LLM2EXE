@@ -12,7 +12,7 @@ Gated DeltaNet + attention ibrida, 256 esperti di cui 8 attivi per token).
 | Fase | Contenuto | Stato |
 |---|---|---|
 | 1 | Lettore GGUF (mmap), kernel Q4_K / Q6_K / Q8_K, benchmark | fatto |
-| 2 | Tokenizer BPE | da fare |
+| 2 | Tokenizer BPE (pre-tokenizer qwen35), identico a llama.cpp | fatto |
 | 3 | Forward pass (DeltaNet, attention, MoE), confronto con llama.cpp | da fare |
 | 4 | Generazione e benchmark reale | da fare |
 | 5 | Esperti su file separati + cache + lettura diretta da SSD | da fare |
@@ -33,12 +33,19 @@ cmd /c build.bat
 .\build\test_kernels.exe modello.gguf       # test dei kernel
 .\build\l2e_bench.exe modello.gguf 4 8 16   # banda RAM e token simulato
 .\.venv\Scripts\python.exe scripts\verify_dequant.py modello.gguf   # confronto con la libreria gguf
+.\build\l2e_tokenize.exe modello.gguf -f testo.txt [--decode] [--roundtrip] [--bench N]
+.\.venv\Scripts\python.exe scripts\verify_tokenizer.py modello.gguf <percorso>\llama-tokenize.exe
 ```
+
+Il testo da tokenizzare va passato con `-f` (file UTF-8): con `-p` da PowerShell
+i caratteri non ASCII arrivano nella codifica di Windows, non in UTF-8.
 
 ## Struttura
 
 - `src/gguf.*`: lettura del file GGUF tramite mmap
 - `src/quant.*`: (de)quantizzazione e prodotti scalari, versioni di riferimento e AVX2
+- `src/tokenizer.*`: tokenizer BPE byte-level con pre-tokenizer qwen35
+- `src/unicode_tables.h`: categorie Unicode, generato da `scripts/gen_unicode.py`
 - `src/util.*`: fp16, timer, allocazione, PRNG
 - `tools/`: inspect, dump, bench
 - `tests/`: test dei kernel
