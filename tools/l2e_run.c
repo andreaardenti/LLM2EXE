@@ -12,6 +12,10 @@
  *   --top K      K per --dump (default 10)
  *   --ppl N      calcola la perplexity del testo a blocchi di N token (come llama-perplexity)
  *   --chunks K   numero massimo di blocchi per --ppl
+ *   --experts F  esperti dal file separato F (creato con l2e_split), letti dall'SSD
+ *   --cache GB   RAM per la cache degli esperti (default 8; 0 = minimo)
+ *   --warm       riempie subito la cache leggendo gli esperti in sequenza
+ *   --prefetch K esperti del layer successivo da pre-caricare in generazione (default 8, 0 = no)
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -21,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "gguf.h"
+#include "expert_store.h"
 #include "model.h"
 #include "tokenizer.h"
 #include "util.h"
@@ -67,6 +72,18 @@ static void dump_top(FILE *f, int step, int chosen, const float *logits, int n, 
     fflush(f);
 }
 
+/* statistiche della cache esperti (differenza rispetto a "prima", se data) */
+static void print_xs(const char *what, xs_stats s, const xs_stats *prima) {
+    if (prima) {
+        s.hits -= prima->hits; s.misses -= prima->misses; s.prefetched -= prima->prefetched;
+        s.prefetch_used -= prima->prefetch_used; s.bytes_read -= prima->bytes_read; s.t_wait -= prima->t_wait; s.t_issue -= prima->t_issue;
+    }
+    const double tot = (double)(s.hits + s.misses);
+    fprintf(stderr, "[%s: %.1f%% trovati in RAM (%llu/%llu), prefetch %llu di cui usati %llu, letti %.2f GB, attesa SSD %.2f s, avvio prefetch %.2f s]\n",
+            what, tot > 0 ? 100.0 * s.hits / tot : 0.0, s.hits, (unsigned long long)tot, s.prefetched, s.prefetch_used,
+            s.bytes_read / 1073741824.0, s.t_wait, s.t_issue);
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) {
         fprintf(stderr, "uso: %s <gguf> (-p testo | -f file) [-n N] [-c N] [-t N] [--chat] [--dump FILE] [--top K]\n", argv[0]);
@@ -80,7 +97,9 @@ int main(int argc, char **argv) {
     char *owned = NULL;
     size_t len = 0;
     int n_gen = 64, n_ctx = 4096, threads = 8, chat = 0, topk = 10, ppl_ctx = 0, ppl_chunks = 0, batch = 64, max_prompt = 0;
-    const char *dump_path = NULL;
+    const char *dump_path = NULL, *experts_path = NULL;
+    double cache_gb = 8;
+    int prefetch = 8, warm = 0;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "-p") && i + 1 < argc) { text = argv[++i]; len = strlen(text); }
         else if (!strcmp(argv[i], "-f") && i + 1 < argc) {
@@ -98,6 +117,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--top") && i + 1 < argc) topk = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ppl") && i + 1 < argc) ppl_ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--chunks") && i + 1 < argc) ppl_chunks = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--experts") && i + 1 < argc) experts_path = argv[++i];
+        else if (!strcmp(argv[i], "--cache") && i + 1 < argc) cache_gb = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--prefetch") && i + 1 < argc) prefetch = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--warm")) warm = 1;
     }
     if (!text) { fprintf(stderr, "manca il testo (-p o -f)\n"); return 1; }
     if (topk > 64) topk = 64;
@@ -109,6 +132,18 @@ int main(int argc, char **argv) {
     tokenizer *tk = tok_load(&f);
     model *m = model_load(&f, n_ctx, batch);
     if (!tk || !m) return 1;
+    if (experts_path) {
+        m->xs = xs_open(experts_path, &f, (size_t)(cache_gb * 1073741824.0));
+        if (!m->xs) return 1;
+        m->prefetch = prefetch;
+        fprintf(stderr, "[esperti da %s: cache %d slot = %.2f GB, prefetch %d]\n", experts_path,
+                xs_n_slots(m->xs), xs_n_slots(m->xs) * (double)xs_slot_bytes(m->xs) / 1073741824.0, prefetch);
+        if (warm) {
+            const double tw = xs_warm(m->xs);
+            const double gb = xs_n_slots(m->xs) * (double)xs_slot_bytes(m->xs) / 1073741824.0;
+            fprintf(stderr, "[cache riempita in %.2f s (%.1f GB/s)]\n", tw, gb / tw);
+        }
+    }
     fprintf(stderr, "[modello pronto in %.2f s, %d thread]\n", l2e_time() - t0, threads);
 
     if (ppl_ctx > 0) {
@@ -148,6 +183,7 @@ int main(int argc, char **argv) {
             fflush(stdout);
         }
         printf("\nPPL finale = %.4f  (%d token valutati, %.1f s)\n", exp(nll / count), count, l2e_time() - t);
+        if (m->xs) print_xs("esperti", xs_get_stats(m->xs), NULL);
         free(toks);
         return 0;
     }
@@ -181,6 +217,8 @@ int main(int argc, char **argv) {
     }
     tp = l2e_time() - tp;
     model_timing tim_prompt = m->timing;
+    xs_stats xs_prompt = {0};
+    if (m->xs) xs_prompt = xs_get_stats(m->xs);
 
     /* generazione */
     double tg = l2e_time();
@@ -219,9 +257,15 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[tempo: attention %.0f%%, DeltaNet %.0f%%, MoE %.0f%%, output %.0f%%]\n",
             100 * tt.t_attn / tot, 100 * tt.t_delta / tot, 100 * tt.t_moe / tot, 100 * tt.t_output / tot);
 
+    if (m->xs) {
+        print_xs("esperti, prompt", xs_prompt, NULL);
+        print_xs("esperti, generazione", xs_get_stats(m->xs), &xs_prompt);
+    }
+
     if (dump) fclose(dump);
     if (chat) free(prompt);
     free(ids); free(owned);
+    if (m->xs) xs_close(m->xs);
     model_free(m);
     tok_free(tk);
     gguf_close(&f);

@@ -42,7 +42,7 @@ typedef struct {
 
 /* sotto-fasi per il profilo dettagliato */
 enum { P_ATT_PROJ, P_ATT_CORE, P_ATT_OUT, P_DN_PROJ, P_DN_CONV, P_DN_REC, P_DN_OUT,
-       P_MOE_ROUTER, P_MOE_GATEUP, P_MOE_ACT, P_MOE_DOWN, P_MOE_COMB, P_COUNT };
+       P_MOE_ROUTER, P_MOE_IO, P_MOE_GATEUP, P_MOE_ACT, P_MOE_DOWN, P_MOE_COMB, P_COUNT };
 
 typedef struct {
     double t_attn, t_delta, t_moe, t_output;     /* tempi cumulati per profilo */
@@ -67,6 +67,9 @@ typedef struct {
 
     model_buffers *b;           /* buffer di lavoro, dimensionati su max_batch */
     model_timing   timing;
+
+    struct expert_store *xs;    /* esperti da file separato (NULL = dal GGUF in memoria) */
+    int  prefetch;              /* esperti da pre-caricare per il layer successivo (0 = no) */
 } model;
 
 enum { LOGITS_NONE = 0, LOGITS_LAST = 1, LOGITS_ALL = 2 };

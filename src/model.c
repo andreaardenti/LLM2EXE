@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "expert_store.h"
 #include "model.h"
 #include "util.h"
 
@@ -29,6 +30,7 @@ struct model_buffers {
     float *g, *u, *d;  block_q8_K *hq;   /* [B*n_used][ff], [B*n_used][n_embd] */
     float *sg, *su, *sd; block_q8_K *shq;/* esperto condiviso: [B][ff], [B][n_embd] */
     float *logits;                       /* [B][n_vocab] */
+    float *pf_x, *pf_r;                  /* prefetch: [n_embd], [n_expert] */
 };
 
 static void *zalloc(size_t n) {
@@ -178,6 +180,8 @@ model *model_load(gguf_file *f, int max_ctx, int max_batch) {
     b->shq     = zalloc(sizeof(block_q8_K) * B * (ff / QK_K));
     b->sd      = zalloc(sizeof(float) * B * E);
     b->logits  = zalloc(sizeof(float) * B * (size_t)c->n_vocab);
+    b->pf_x    = zalloc(sizeof(float) * E);
+    b->pf_r    = zalloc(sizeof(float) * (size_t)c->n_expert);
     return m;
 }
 
@@ -186,7 +190,8 @@ void model_free(model *m) {
     model_buffers *b = m->b;
     void *bufs[] = { b->x, b->xn, b->out, b->xq, b->qfull, b->q, b->ao, b->aoq, b->qkv, b->conv, b->z,
                      b->beta, b->alpha, b->att, b->router, b->sel, b->slot_of, b->wsel, b->slot_tok,
-                     b->xe, b->xef, b->g, b->u, b->hq, b->d, b->sg, b->su, b->shq, b->sd, b->logits };
+                     b->xe, b->xef, b->g, b->u, b->hq, b->d, b->sg, b->su, b->shq, b->sd, b->logits,
+                     b->pf_x, b->pf_r };
     for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) l2e_free(bufs[i]);
     free(b);
     l2e_free(m->k_cache); l2e_free(m->v_cache); l2e_free(m->ssm_state); l2e_free(m->conv_state);
@@ -206,7 +211,7 @@ static inline const float *F(const gguf_tensor *t) { return (const float *)t->da
 
 const char *model_prof_names[P_COUNT] = {
     "att proiezioni", "att nucleo", "att uscita", "DN proiezioni", "DN conv+norm", "DN ricorrenza", "DN uscita",
-    "MoE router+gruppi", "MoE gate/up", "MoE attivazione", "MoE down", "MoE somma",
+    "MoE router+gruppi", "MoE attesa SSD", "MoE gate/up", "MoE attivazione", "MoE down", "MoE somma",
 };
 
 /* cronometro delle sotto-fasi: accumula il tempo trascorso dall'ultimo PROF */
@@ -253,6 +258,22 @@ static mm_job job(const gguf_tensor *W, int e, int n_tok,
     j.rows = (int)W->ne[1];
     j.cols = (int)W->ne[0];
     j.W = W->data + (e > 0 ? (size_t)e * W->row_bytes * (size_t)W->ne[1] : 0);
+    j.n_tok = n_tok;
+    j.xq = xq;  j.xq_stride = x_stride / QK_K;
+    j.xf = xf;  j.xf_stride = x_stride;
+    j.y = y;    j.y_stride = y_stride;
+    return j;
+}
+
+/* Lavoro su una parte (gate/up/down) di un esperto letto dal file esperti. */
+static mm_job job_xs(const xs_layer_desc *D, int part, const uint8_t *rec, int n_tok,
+                     const block_q8_K *xq, const float *xf, size_t x_stride, float *y, size_t y_stride) {
+    mm_job j;
+    j.type = D->type[part];
+    j.row_bytes = D->row_bytes[part];
+    j.rows = (int)D->rows[part];
+    j.cols = (int)D->cols[part];
+    j.W = rec + D->part_off[part];
     j.n_tok = n_tok;
     j.xq = xq;  j.xq_stride = x_stride / QK_K;
     j.xf = xf;  j.xf_stride = x_stride;
@@ -544,13 +565,60 @@ static void moe(model *m, const layer_weights *L, int n) {
         memcpy(b->xef + (size_t)sl * E, b->xn + (size_t)t * E, sizeof(float) * E);
     }
 
+    /* esperti dal file separato: quelli mancanti si leggono dall'SSD */
+    const int il = (int)(L - m->layers);
+    const xs_layer_desc *D = m->xs ? xs_layer(m->xs, il) : NULL;
+    static const uint8_t *rec[1024];
+    if (m->xs) {
+        int ids[1024], na = 0;
+        for (int e = 0; e < ne; e++) if (count[e]) ids[na++] = e;
+        PROF(P_MOE_ROUTER);
+        const uint8_t *p[1024];
+        xs_fetch(m->xs, il, ids, na, p);
+        for (int k = 0; k < na; k++) rec[ids[k]] = p[k];
+        PROF(P_MOE_IO);
+        /* prefetch: il router del layer successivo applicato allo stato attuale
+           indovina quasi sempre gran parte dei suoi esperti; la lettura parte
+           subito e si sovrappone al calcolo di questo layer e del prossimo mixer */
+        /* serve spazio per due layer interi, altrimenti il prefetch scarta esperti ancora utili */
+        const int room = xs_n_slots(m->xs) >= 2 * ne + 64;
+        if (room && n > 1 && il + 1 < c->n_layer) {
+            /* blocco di prompt: servira' quasi tutto il layer successivo; lo si
+               legge mentre si calcola questo (lettura ~80 ms, calcolo ~150 ms) */
+            int all[1024];
+            for (int e = 0; e < ne; e++) all[e] = e;
+            xs_prefetch(m->xs, il + 1, all, ne);
+        }
+        if (room && m->prefetch > 0 && n == 1 && il + 1 < c->n_layer) {
+            const layer_weights *L1 = &m->layers[il + 1];
+            rmsnorm(b->pf_x, b->x, F(L1->post_norm), E, c->rms_eps);
+            matvec(L1->gate_inp->type, L1->gate_inp->data, L1->gate_inp->row_bytes, ne, E, b->pf_x, b->pf_r);
+            int pids[64], np = m->prefetch < 64 ? m->prefetch : 64;
+            for (int s = 0; s < np; s++) {
+                int best = -1;
+                for (int e = 0; e < ne; e++) {
+                    int taken = 0;
+                    for (int q = 0; q < s; q++) taken |= pids[q] == e;
+                    if (!taken && (best < 0 || b->pf_r[e] > b->pf_r[best])) best = e;
+                }
+                pids[s] = best;
+            }
+            xs_prefetch(m->xs, il + 1, pids, np);
+        }
+    }
+
     static mm_job jobs[2 * 1024 + 1];
     int nj = 0;
     for (int e = 0; e < ne; e++) {
         if (!count[e]) continue;
         const size_t o = (size_t)offset[e];
-        jobs[nj++] = job(L->gate_exps, e, count[e], b->xe + o * bpr, b->xef + o * E, E, b->g + o * ff, ff);
-        jobs[nj++] = job(L->up_exps,   e, count[e], b->xe + o * bpr, b->xef + o * E, E, b->u + o * ff, ff);
+        if (D) {
+            jobs[nj++] = job_xs(D, XS_GATE, rec[e], count[e], b->xe + o * bpr, b->xef + o * E, E, b->g + o * ff, ff);
+            jobs[nj++] = job_xs(D, XS_UP,   rec[e], count[e], b->xe + o * bpr, b->xef + o * E, E, b->u + o * ff, ff);
+        } else {
+            jobs[nj++] = job(L->gate_exps, e, count[e], b->xe + o * bpr, b->xef + o * E, E, b->g + o * ff, ff);
+            jobs[nj++] = job(L->up_exps,   e, count[e], b->xe + o * bpr, b->xef + o * E, E, b->u + o * ff, ff);
+        }
     }
     PROF(P_MOE_ROUTER);
     run_jobs(jobs, nj);
@@ -579,7 +647,8 @@ static void moe(model *m, const layer_weights *L, int n) {
     for (int e = 0; e < ne; e++) {
         if (!count[e]) continue;
         const size_t o = (size_t)offset[e];
-        jobs[nj++] = job(L->down_exps, e, count[e], b->hq + o * (ff / QK_K), b->g + o * ff, ff, b->d + o * E, E);
+        if (D) jobs[nj++] = job_xs(D, XS_DOWN, rec[e], count[e], b->hq + o * (ff / QK_K), b->g + o * ff, ff, b->d + o * E, E);
+        else   jobs[nj++] = job(L->down_exps, e, count[e], b->hq + o * (ff / QK_K), b->g + o * ff, ff, b->d + o * E, E);
     }
     jobs[nj++] = job(L->down_shexp, -1, n, b->shq, b->sg, sff, b->sd, E);
     run_jobs(jobs, nj);
@@ -607,6 +676,12 @@ float *model_forward_batch(model *m, const int32_t *tokens, int n, int pos0, int
     if (n < 1 || n > m->max_batch) { fprintf(stderr, "model: blocco di %d token non valido\n", n); exit(1); }
     if (pos0 + n > m->max_ctx) { fprintf(stderr, "model: contesto pieno (%d)\n", m->max_ctx); exit(1); }
 
+    if (m->xs && n > 1 && xs_n_slots(m->xs) >= 2 * c->n_expert + 64) {
+        /* prompt: il layer 0 si legge mentre si calcola il suo mixer */
+        int all[1024];
+        for (int e = 0; e < c->n_expert; e++) all[e] = e;
+        xs_prefetch(m->xs, 0, all, c->n_expert);
+    }
     for (int t = 0; t < n; t++)
         dequantize_row(m->tok_embd->type, m->tok_embd->data + (size_t)tokens[t] * m->tok_embd->row_bytes,
                        b->x + (size_t)t * E, E);
