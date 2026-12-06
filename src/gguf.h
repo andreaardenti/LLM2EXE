@@ -31,6 +31,8 @@ typedef struct {
     uint32_t    arr_type;    /* per gli array: tipo degli elementi */
     uint64_t    arr_len;
     const uint8_t *arr_data; /* inizio dei dati dell'array dentro il file mappato */
+    const uint8_t *raw;      /* la voce intera (chiave, tipo, valore) nel file: per ricopiarla */
+    uint64_t    raw_len;
 } gguf_kv;
 
 typedef struct {
@@ -45,20 +47,28 @@ typedef struct {
     uint64_t       n_rows;   /* prodotto di ne[1..] */
 } gguf_tensor;
 
+#define GGUF_MAX_PARTS 64
+
 typedef struct {
     char          *path;
-    void          *hfile, *hmap;   /* HANDLE Windows */
-    const uint8_t *base;
-    uint64_t       size;
+    void          *hfile, *hmap;   /* HANDLE Windows (primo file) */
+    const uint8_t *base;           /* primo file mappato */
+    uint64_t       size;           /* dimensione del primo file */
     uint32_t       version;
     uint64_t       n_kv, n_tensors;
-    gguf_kv       *kv;
-    gguf_tensor   *tensors;
+    gguf_kv       *kv;             /* metadati (dal primo file) */
+    gguf_tensor   *tensors;        /* tensori di tutte le parti */
     uint64_t       alignment;
-    uint64_t       data_offset;    /* offset nel file della sezione dati */
+    uint64_t       data_offset;    /* offset nel primo file della sezione dati */
+    /* modelli divisi in piu' file (nome-00001-of-0000N.gguf): le altre parti */
+    int            n_parts;
+    void          *part_hfile[GGUF_MAX_PARTS], *part_hmap[GGUF_MAX_PARTS];
+    const uint8_t *part_base[GGUF_MAX_PARTS];
+    uint64_t       total_size;     /* somma delle dimensioni di tutte le parti */
 } gguf_file;
 
-/* Apre e mappa in memoria (mmap) un file GGUF. 0 = ok. */
+/* Apre e mappa in memoria (mmap) un file GGUF; se e' la prima parte di un
+   modello diviso, apre anche le altre. 0 = ok. */
 int  gguf_open(gguf_file *f, const char *path);
 void gguf_close(gguf_file *f);
 

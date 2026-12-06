@@ -8,6 +8,11 @@
  *   <tool_call>\n<function=nome>\n<parameter=chiave>\nvalore\n</parameter>\n</function>\n</tool_call>
  */
 
+/* Adatta i dettagli alla variante del template trovata nel GGUF
+   (tokenizer.chat_template): Qwen3.5 scrive i parametri scalari non stringa
+   con |string ("True", "None"), Qwen3.6 con |tojson ("true", "null"). */
+void chat_set_template(const char *tmpl, size_t len);
+
 /* messages e tools nel formato OpenAI. Ritorna il prompt (da liberare) o NULL con err. */
 char *chat_render(const jval *messages, const jval *tools, int enable_thinking, char *err, size_t errsz);
 

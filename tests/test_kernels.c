@@ -40,6 +40,22 @@ static void random_q6_K(block_q6_K *b, int nb, uint64_t *s) {
     }
 }
 
+static void random_q5_K(block_q5_K *b, int nb, uint64_t *s) {
+    for (int i = 0; i < nb; i++) {
+        uint8_t *p = (uint8_t *)&b[i];
+        for (size_t j = 0; j < sizeof(block_q5_K); j++) p[j] = (uint8_t)l2e_rand_u64(s);
+        b[i].d    = fp32_to_fp16(0.001f + 0.01f * fabsf(l2e_rand_f32(s)));
+        b[i].dmin = fp32_to_fp16(0.001f + 0.01f * fabsf(l2e_rand_f32(s)));
+    }
+}
+
+static void random_q8_0(block_q8_0 *b, int nb, uint64_t *s) {
+    for (int i = 0; i < nb; i++) {
+        for (int j = 0; j < QK8_0; j++) b[i].qs[j] = (int8_t)l2e_rand_u64(s); /* anche -128 */
+        b[i].d = fp32_to_fp16(0.0005f + 0.005f * fabsf(l2e_rand_f32(s)));
+    }
+}
+
 static double dot_d(const float *a, const float *b, int n) {
     double s = 0;
     for (int i = 0; i < n; i++) s += (double)a[i] * b[i];
@@ -51,6 +67,8 @@ static void test_random(void) {
     uint64_t s = 0x9E3779B97F4A7C15ull;
     block_q4_K q4[NB];
     block_q6_K q6[NB];
+    block_q5_K q5[NB];
+    block_q8_0 q80[N / QK8_0];
     block_q8_K q8[NB];
     static float x[N], w[N], xd[N];
 
@@ -71,7 +89,35 @@ static void test_random(void) {
         ref = dot_d(w, xd, N);
         check("Q6_K ref vs float", vec_dot_q6_K_q8_K_ref(N, q6, q8), ref, 1e-4);
         check("Q6_K avx2 vs ref", vec_dot_q6_K_q8_K_avx2(N, q6, q8), vec_dot_q6_K_q8_K_ref(N, q6, q8), 1e-4);
+
+        random_q5_K(q5, NB, &s);
+        dequantize_row_q5_K(q5, w, N);
+        ref = dot_d(w, xd, N);
+        check("Q5_K ref vs float", vec_dot_q5_K_q8_K_ref(N, q5, q8), ref, 1e-4);
+        check("Q5_K avx2 vs ref", vec_dot_q5_K_q8_K_avx2(N, q5, q8), vec_dot_q5_K_q8_K_ref(N, q5, q8), 1e-4);
+
+        random_q8_0(q80, N / QK8_0, &s);
+        dequantize_row_q8_0(q80, w, N);
+        ref = dot_d(w, xd, N);
+        check("Q8_0 ref vs float", vec_dot_q8_0_q8_K_ref(N, q80, q8), ref, 1e-4);
+        check("Q8_0 avx2 vs ref", vec_dot_q8_0_q8_K_avx2(N, q80, q8), vec_dot_q8_0_q8_K_ref(N, q80, q8), 1e-4);
     }
+
+    /* x4: una riga per 4 vettori, contro il prodotto singolo di riferimento */
+    static block_q8_K y4[4][NB];
+    for (int t = 0; t < 4; t++) {
+        for (int i = 0; i < N; i++) x[i] = l2e_rand_f32(&s) * (1 + t);
+        quantize_row_q8_K(x, y4[t], N);
+    }
+    float o[4];
+    vec_dot_x4(GGML_TYPE_Q4_K, N, q4, y4[0], NB, o);
+    for (int t = 0; t < 4; t++) check("Q4_K x4 vs ref", o[t], vec_dot_q4_K_q8_K_ref(N, q4, y4[t]), 1e-4);
+    vec_dot_x4(GGML_TYPE_Q5_K, N, q5, y4[0], NB, o);
+    for (int t = 0; t < 4; t++) check("Q5_K x4 vs ref", o[t], vec_dot_q5_K_q8_K_ref(N, q5, y4[t]), 1e-4);
+    vec_dot_x4(GGML_TYPE_Q6_K, N, q6, y4[0], NB, o);
+    for (int t = 0; t < 4; t++) check("Q6_K x4 vs ref", o[t], vec_dot_q6_K_q8_K_ref(N, q6, y4[t]), 1e-4);
+    vec_dot_x4(GGML_TYPE_Q8_0, N, q80, y4[0], NB, o);
+    for (int t = 0; t < 4; t++) check("Q8_0 x4 vs ref", o[t], vec_dot_q8_0_q8_K_ref(N, q80, y4[t]), 1e-4);
 }
 
 static void test_real(const char *path) {
@@ -82,7 +128,9 @@ static void test_real(const char *path) {
         "blk.0.ffn_down_exps.weight",  /* Q6_K */
         "blk.0.attn_qkv.weight",       /* Q6_K */
         "blk.39.ffn_up_exps.weight",   /* Q6_K */
-        "blk.3.attn_output.weight",    /* Q4_K */
+        "blk.3.attn_output.weight",    /* Q4_K (35B) / Q8_0 (397B) */
+        "blk.0.ffn_gate_shexp.weight", /* Q8_0 (397B) */
+        "token_embd.weight",
     };
     uint64_t s = 12345;
     printf("\nTest con pesi reali: matvec Q8_K vs float (512 righe per tensore)\n");

@@ -132,6 +132,10 @@ int main(int argc, char **argv) {
     tokenizer *tk = tok_load(&f);
     model *m = model_load(&f, n_ctx, batch);
     if (!tk || !m) return 1;
+    if (!experts_path && !model_has_experts(m)) {
+        fprintf(stderr, "questo e' un GGUF base senza esperti: serve --experts <file.l2ex>\n");
+        return 1;
+    }
     if (experts_path) {
         m->xs = xs_open(experts_path, &f, (size_t)(cache_gb * 1073741824.0));
         if (!m->xs) return 1;

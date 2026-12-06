@@ -115,39 +115,39 @@ static int fail(gguf_file *f, const char *msg) {
     return -1;
 }
 
-int gguf_open(gguf_file *f, const char *path) {
-    memset(f, 0, sizeof(*f));
-    f->path = _strdup(path);
-
-    HANDLE hf = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                            FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hf == INVALID_HANDLE_VALUE) return fail(f, "impossibile aprire il file");
-    f->hfile = hf;
-
+/* mappa un file: ritorna la base, o NULL */
+static const uint8_t *map_file(const char *path, void **hfile, void **hmap, uint64_t *size) {
+    HANDLE hf = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return NULL;
     LARGE_INTEGER sz;
     GetFileSizeEx(hf, &sz);
-    f->size = (uint64_t)sz.QuadPart;
-
     HANDLE hm = CreateFileMappingA(hf, NULL, PAGE_READONLY, 0, 0, NULL);
-    if (!hm) return fail(f, "CreateFileMapping fallita");
-    f->hmap = hm;
+    if (!hm) { CloseHandle(hf); return NULL; }
+    const uint8_t *base = (const uint8_t *)MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
+    if (!base) { CloseHandle(hm); CloseHandle(hf); return NULL; }
+    *hfile = hf; *hmap = hm; *size = (uint64_t)sz.QuadPart;
+    return base;
+}
 
-    f->base = (const uint8_t *)MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
-    if (!f->base) return fail(f, "MapViewOfFile fallita");
-
-    cursor c = { f->base, f->base, f->base + f->size, 0 };
-    if (!need(&c, 4) || memcmp(c.p, "GGUF", 4) != 0) return fail(f, "magic non valido");
+/*
+ * Legge intestazione, metadati e tabella dei tensori di un file mappato.
+ * keep_kv: conserva i metadati (solo per il primo file). I tensori trovati
+ * vengono aggiunti in fondo a f->tensors con i puntatori dentro questo file.
+ */
+static int parse_part(gguf_file *f, const uint8_t *base, uint64_t size, int keep_kv, const char *path) {
+    cursor c = { base, base, base + size, 0 };
+    if (!need(&c, 4) || memcmp(c.p, "GGUF", 4) != 0) { fprintf(stderr, "gguf: magic non valido (%s)\n", path); return -1; }
     c.p += 4;
-    f->version   = rd_u32(&c);
-    f->n_tensors = rd_u64(&c);
-    f->n_kv      = rd_u64(&c);
-    if (f->version < 2) return fail(f, "versione GGUF non supportata");
+    const uint32_t version = rd_u32(&c);
+    const uint64_t n_tensors = rd_u64(&c);
+    const uint64_t n_kv = rd_u64(&c);
+    if (version < 2) { fprintf(stderr, "gguf: versione non supportata (%s)\n", path); return -1; }
 
-    /* metadati */
-    f->alignment = 32;
-    f->kv = (gguf_kv *)calloc((size_t)f->n_kv, sizeof(gguf_kv));
-    for (uint64_t k = 0; k < f->n_kv && !c.err; k++) {
-        gguf_kv *kv = &f->kv[k];
+    uint64_t alignment = 32;
+    gguf_kv *kvs = (gguf_kv *)calloc((size_t)n_kv + 1, sizeof(gguf_kv));
+    for (uint64_t k = 0; k < n_kv && !c.err; k++) {
+        gguf_kv *kv = &kvs[k];
+        kv->raw = c.p;
         uint64_t klen;
         const char *key = rd_str(&c, &klen);
         kv->key  = dup_str(key, klen);
@@ -168,14 +168,22 @@ int gguf_open(gguf_file *f, const char *path) {
         } else {
             read_scalar(&c, kv->type, kv);
         }
-        if (strcmp(kv->key, "general.alignment") == 0) f->alignment = (uint64_t)kv->i;
+        kv->raw_len = (uint64_t)(c.p - kv->raw);
+        if (strcmp(kv->key, "general.alignment") == 0) alignment = (uint64_t)kv->i;
     }
-    if (c.err) return fail(f, "metadati troncati o corrotti");
+    if (c.err) { fprintf(stderr, "gguf: metadati troncati o corrotti (%s)\n", path); return -1; }
+    if (keep_kv) {
+        f->version = version; f->n_kv = n_kv; f->kv = kvs; f->alignment = alignment;
+    } else {
+        for (uint64_t k = 0; k < n_kv; k++) free(kvs[k].key);
+        free(kvs);
+    }
 
-    /* descrittori dei tensori */
-    f->tensors = (gguf_tensor *)calloc((size_t)f->n_tensors, sizeof(gguf_tensor));
-    for (uint64_t t = 0; t < f->n_tensors && !c.err; t++) {
-        gguf_tensor *ti = &f->tensors[t];
+    const uint64_t t0 = f->n_tensors;
+    f->tensors = (gguf_tensor *)realloc(f->tensors, sizeof(gguf_tensor) * (size_t)(t0 + n_tensors + 1));
+    memset(f->tensors + t0, 0, sizeof(gguf_tensor) * (size_t)n_tensors);
+    for (uint64_t t = 0; t < n_tensors && !c.err; t++) {
+        gguf_tensor *ti = &f->tensors[t0 + t];
         uint64_t nlen;
         const char *name = rd_str(&c, &nlen);
         ti->name   = dup_str(name, nlen);
@@ -186,23 +194,57 @@ int gguf_open(gguf_file *f, const char *path) {
         ti->type   = rd_u32(&c);
         ti->offset = rd_u64(&c);
     }
-    if (c.err) return fail(f, "tabella dei tensori troncata");
+    f->n_tensors = t0 + n_tensors;
+    if (c.err) { fprintf(stderr, "gguf: tabella dei tensori troncata (%s)\n", path); return -1; }
 
-    uint64_t pos = (uint64_t)(c.p - c.begin);
-    f->data_offset = (pos + f->alignment - 1) / f->alignment * f->alignment;
-
-    for (uint64_t t = 0; t < f->n_tensors; t++) {
+    const uint64_t pos = (uint64_t)(c.p - c.begin);
+    const uint64_t data_offset = (pos + alignment - 1) / alignment * alignment;
+    if (keep_kv) f->data_offset = data_offset;
+    for (uint64_t t = t0; t < f->n_tensors; t++) {
         gguf_tensor *ti = &f->tensors[t];
         if (!ggml_type_size(ti->type)) {
             fprintf(stderr, "gguf: tipo %u non supportato nel tensore %s\n", ti->type, ti->name);
-            return fail(f, "tipo di tensore non supportato");
+            return -1;
         }
         ti->row_bytes = ggml_row_size(ti->type, ti->ne[0]);
         ti->n_rows    = ti->ne[1] * ti->ne[2] * ti->ne[3];
         ti->nbytes    = ti->row_bytes * (size_t)ti->n_rows;
-        if (f->data_offset + ti->offset + ti->nbytes > f->size) return fail(f, "tensore oltre la fine del file");
-        ti->data = f->base + f->data_offset + ti->offset;
+        if (data_offset + ti->offset + ti->nbytes > size) { fprintf(stderr, "gguf: tensore %s oltre la fine del file\n", ti->name); return -1; }
+        ti->data = base + data_offset + ti->offset;
     }
+    return 0;
+}
+
+int gguf_open(gguf_file *f, const char *path) {
+    memset(f, 0, sizeof(*f));
+    f->path = _strdup(path);
+    f->base = map_file(path, &f->hfile, &f->hmap, &f->size);
+    if (!f->base) return fail(f, "impossibile aprire il file");
+    f->total_size = f->size;
+    if (parse_part(f, f->base, f->size, 1, path)) return fail(f, "file non valido");
+
+    /* modello diviso: le parti si chiamano ...-00001-of-0000N.gguf */
+    const int n_split = (int)gguf_get_int(f, "split.count", 1);
+    if (n_split <= 1) return 0;
+    if (n_split > GGUF_MAX_PARTS) return fail(f, "troppe parti");
+    const char *mark = strstr(path, "-00001-of-");
+    if (!mark) return fail(f, "modello diviso ma il nome non e' ...-00001-of-0000N.gguf");
+    char *name = _strdup(path);
+    const size_t at = (size_t)(mark - path) + 1;
+    for (int k = 2; k <= n_split; k++) {
+        char num[8];
+        snprintf(num, sizeof(num), "%05d", k);
+        memcpy(name + at, num, 5);
+        int i = f->n_parts;
+        f->part_base[i] = map_file(name, &f->part_hfile[i], &f->part_hmap[i], &(uint64_t){0});
+        if (!f->part_base[i]) { fprintf(stderr, "gguf: manca la parte %s\n", name); free(name); return fail(f, "parte mancante"); }
+        LARGE_INTEGER sz;
+        GetFileSizeEx((HANDLE)f->part_hfile[i], &sz);
+        f->n_parts++;
+        f->total_size += (uint64_t)sz.QuadPart;
+        if (parse_part(f, f->part_base[i], (uint64_t)sz.QuadPart, 0, name)) { free(name); return fail(f, "parte non valida"); }
+    }
+    free(name);
     return 0;
 }
 
@@ -212,10 +254,14 @@ void gguf_close(gguf_file *f) {
     if (f->base)  UnmapViewOfFile(f->base);
     if (f->hmap)  CloseHandle((HANDLE)f->hmap);
     if (f->hfile) CloseHandle((HANDLE)f->hfile);
+    for (int i = 0; i < f->n_parts; i++) {
+        UnmapViewOfFile(f->part_base[i]);
+        CloseHandle((HANDLE)f->part_hmap[i]);
+        CloseHandle((HANDLE)f->part_hfile[i]);
+    }
     free(f->path);
     memset(f, 0, sizeof(*f));
 }
-
 /* ---------------------------------------------------------------- ricerca */
 
 const gguf_kv *gguf_find_kv(const gguf_file *f, const char *key) {

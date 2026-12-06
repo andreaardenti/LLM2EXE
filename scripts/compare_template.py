@@ -2,7 +2,8 @@
 Confronta il template di chat in C (build/test_chat.exe render) con quello
 Jinja originale applicato da llama-server (/apply-template).
 
-uso: python scripts/compare_template.py <modello.gguf> <cartella bin di llama.cpp>
+uso: python scripts/compare_template.py <modello.gguf> <cartella bin di llama.cpp> [template.jinja]
+(con il template si prova quello al posto del template del modello)
 """
 import json
 import os
@@ -58,6 +59,13 @@ CASES = {
          "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"b.txt\"}"}}]},
         {"role": "tool", "tool_call_id": "c3", "content": "contenuto di b"},
     ]},
+    "argomenti_scalari": {"tools": TOOLS, "messages": [
+        {"role": "user", "content": "x"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "bash",
+             "arguments": "{\"command\": \"ls\", \"timeout\": 2.5, \"verbose\": true, \"quiet\": false, \"env\": null, \"n\": 7}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]},
     "think_nel_testo": {"messages": [
         {"role": "user", "content": "Domanda 1"},
         {"role": "assistant", "content": "<think>\nragionamento vecchio\n</think>\n\nRisposta 1"},
@@ -78,8 +86,10 @@ def http(path, payload=None):
 
 def main():
     model, bin_dir = sys.argv[1], sys.argv[2]
+    tmpl = sys.argv[3] if len(sys.argv) > 3 else None
+    extra = ["--chat-template-file", tmpl] if tmpl else []
     proc = subprocess.Popen([os.path.join(bin_dir, "llama-server.exe"), "-m", model, "--port", str(PORT),
-                             "-c", "4096", "-t", "4", "-np", "1", "--no-webui", "--jinja"],
+                             "-c", "4096", "-t", "4", "-np", "1", "--no-webui", "--jinja", "--no-warmup"] + extra,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for _ in range(300):
@@ -95,7 +105,7 @@ def main():
             path = os.path.join(tmp, name + ".json")
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(req, f, ensure_ascii=False)
-            ours = subprocess.run([os.path.join(ROOT, "build", "test_chat.exe"), "render", path],
+            ours = subprocess.run([os.path.join(ROOT, "build", "test_chat.exe"), "render", path] + ([tmpl] if tmpl else []),
                                   capture_output=True).stdout.decode("utf-8")
             if ours == ref:
                 ok += 1

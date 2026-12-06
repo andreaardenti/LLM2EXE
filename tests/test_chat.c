@@ -1,5 +1,6 @@
 /*
- * test_chat render <richiesta.json>   -> stampa il prompt (messages + tools)
+ * test_chat render <richiesta.json> [template.jinja]
+ *     -> stampa il prompt (messages + tools); il template, se dato, sceglie la variante
  * test_chat parse  <uscita.txt> [richiesta.json] [pezzo]
  *     -> legge il testo generato a pezzi di "pezzo" byte (default 3) e
  *        stampa ragionamento, testo e chiamate a strumenti come JSON
@@ -34,6 +35,7 @@ int main(int argc, char **argv) {
         char *t = slurp(argv[2], &n);
         jval *req = json_parse(t, n, err, sizeof(err));
         if (!req) { fprintf(stderr, "JSON: %s\n", err); return 1; }
+        if (argc > 3) { size_t tn; char *tt = slurp(argv[3], &tn); chat_set_template(tt, tn); }
         const jval *kw = json_get(req, "chat_template_kwargs");
         const int thinking = json_bool(json_get(kw, "enable_thinking"), 1);
         char *p = chat_render(json_get(req, "messages"), json_get(req, "tools"), thinking, err, sizeof(err));

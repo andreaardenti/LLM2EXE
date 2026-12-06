@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <stdint.h>
 #include <stddef.h>
 
@@ -29,6 +29,23 @@ typedef struct {
     uint16_t d;            /* fp16 */
 } block_q6_K;
 
+/* Q5_K (5,5 bit/peso): come Q4_K ma con un quinto bit per peso in qh.
+ *     peso = d * scala[s] * q - dmin * min[s],  q in 0..31 */
+typedef struct {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t  scales[12];
+    uint8_t  qh[QK_K / 8]; /* bit alto: bit 2j per i nibble bassi del gruppo j, 2j+1 per gli alti */
+    uint8_t  qs[QK_K / 2];
+} block_q5_K;
+
+/* Q8_0 (8,5 bit/peso): blocchi da 32 pesi int8 con una scala fp16. */
+#define QK8_0 32
+typedef struct {
+    uint16_t d;
+    int8_t   qs[QK8_0];
+} block_q8_0;
+
 typedef struct {
     float    d;
     int8_t   qs[QK_K];
@@ -37,13 +54,17 @@ typedef struct {
 
 _Static_assert(sizeof(block_q4_K) == 144, "block_q4_K");
 _Static_assert(sizeof(block_q6_K) == 210, "block_q6_K");
+_Static_assert(sizeof(block_q5_K) == 176, "block_q5_K");
+_Static_assert(sizeof(block_q8_0) == 34,  "block_q8_0");
 _Static_assert(sizeof(block_q8_K) == 292, "block_q8_K");
 
 /* Dequantizzazione di una riga di k elementi in float (k multiplo del blocco). */
 void dequantize_row_q4_K(const block_q4_K *x, float *y, int64_t k);
 void dequantize_row_q6_K(const block_q6_K *x, float *y, int64_t k);
 void dequantize_row_q8_K(const block_q8_K *x, float *y, int64_t k);
-/* Dispatch per tipo ggml (F32, F16, BF16, Q4_K, Q6_K). 0 = ok */
+void dequantize_row_q5_K(const block_q5_K *x, float *y, int64_t k);
+void dequantize_row_q8_0(const block_q8_0 *x, float *y, int64_t k);
+/* Dispatch per tipo ggml (F32, F16, BF16, Q4_K, Q5_K, Q6_K, Q8_0). 0 = ok */
 int  dequantize_row(uint32_t type, const void *src, float *dst, int64_t k);
 
 /* Quantizza un vettore di attivazioni in Q8_K (k multiplo di 256). */
@@ -54,6 +75,12 @@ float vec_dot_q4_K_q8_K_ref (int64_t n, const block_q4_K *x, const block_q8_K *y
 float vec_dot_q6_K_q8_K_ref (int64_t n, const block_q6_K *x, const block_q8_K *y);
 float vec_dot_q4_K_q8_K_avx2(int64_t n, const block_q4_K *x, const block_q8_K *y);
 float vec_dot_q6_K_q8_K_avx2(int64_t n, const block_q6_K *x, const block_q8_K *y);
+float vec_dot_q5_K_q8_K_ref (int64_t n, const block_q5_K *x, const block_q8_K *y);
+float vec_dot_q8_0_q8_K_ref (int64_t n, const block_q8_0 *x, const block_q8_K *y);
+float vec_dot_q5_K_q8_K_avx2(int64_t n, const block_q5_K *x, const block_q8_K *y);
+float vec_dot_q8_0_q8_K_avx2(int64_t n, const block_q8_0 *x, const block_q8_K *y);
+/* una riga per 4 vettori di attivazioni, y[t] = y0 + t*ystride (blocchi Q8_K) */
+void  vec_dot_x4(uint32_t type, int64_t n, const void *x, const block_q8_K *y0, size_t ystride, float *out);
 float vec_dot_f32(int64_t n, const float *x, const float *y);
 
 /*

@@ -140,8 +140,9 @@ expert_store *xs_open(const char *path, const gguf_file *src, size_t cache_bytes
     if (fread(s->L, sizeof(xs_layer_desc), (size_t)nl, fp) != (size_t)nl) { fprintf(stderr, "expert_store: file troncato\n"); exit(1); }
     fclose(fp);
 
-    /* controllo: deve venire dallo stesso GGUF */
-    if (src && s->hd.source_size != src->size) {
+    /* controllo: deve venire dallo stesso GGUF (un GGUF base ricorda la
+       dimensione dell'originale in l2e.source_size) */
+    if (src && s->hd.source_size != (uint64_t)gguf_get_int(src, "l2e.source_size", (int64_t)src->total_size)) {
         fprintf(stderr, "expert_store: %s e' stato creato da un altro GGUF (rifare l2e_split)\n", path);
         exit(1);
     }
@@ -151,6 +152,7 @@ expert_store *xs_open(const char *path, const gguf_file *src, size_t cache_bytes
             char name[128];
             snprintf(name, sizeof(name), "blk.%d.%s.weight", il, names[p]);
             const gguf_tensor *t = gguf_find_tensor(src, name);
+            if (!t && gguf_find_kv(src, "l2e.source_size")) continue;  /* GGUF base: esperti solo nel .l2ex */
             if (!t || t->type != s->L[il].type[p] || t->ne[0] != s->L[il].cols[p] || t->ne[1] != s->L[il].rows[p]) {
                 fprintf(stderr, "expert_store: %s non corrisponde al GGUF\n", name); exit(1);
             }

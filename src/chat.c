@@ -47,6 +47,16 @@ static const char *role_of(const jval *m) { return json_str(json_get(m, "role"),
 
 /* ================================================================ template */
 
+static int g_args_str = 0;   /* 1 = variante Qwen3.5 (scalari con |string) */
+
+void chat_set_template(const char *tmpl, size_t len) {
+    static const char key[] = "args_value is mapping or (args_value is sequence";
+    g_args_str = 0;
+    if (!tmpl) return;
+    for (size_t i = 0; i + sizeof(key) - 1 <= len; i++)
+        if (!memcmp(tmpl + i, key, sizeof(key) - 1)) { g_args_str = 1; return; }
+}
+
 static const char *TOOLS_HELP =
     "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
 
@@ -144,7 +154,10 @@ char *chat_render(const jval *messages, const jval *tools, int enable_thinking, 
                         for (int q = 0; q < a->n_items; q++) {
                             sb_puts(&o, "<parameter="); sb_puts(&o, a->keys[q]); sb_puts(&o, ">\n");
                             const jval *v = a->items[q];
-                            if (v->t == J_STR) sb_put(&o, v->s, v->slen); else json_write(&o, v, 1);
+                            if (v->t == J_STR) sb_put(&o, v->s, v->slen);
+                            else if (g_args_str && v->t == J_BOOL) sb_puts(&o, v->b ? "True" : "False");
+                            else if (g_args_str && v->t == J_NULL) sb_puts(&o, "None");
+                            else json_write(&o, v, 1);
                             sb_puts(&o, "\n</parameter>\n");
                         }
                     json_free(parsed);

@@ -80,8 +80,40 @@ void dequantize_row_q8_K(const block_q8_K *x, float *y, int64_t k) {
         for (int j = 0; j < QK_K; j++) *y++ = x[i].d * x[i].qs[j];
 }
 
+void dequantize_row_q5_K(const block_q5_K *x, float *y, int64_t k) {
+    const int64_t nb = k / QK_K;
+    for (int64_t i = 0; i < nb; i++) {
+        const uint8_t *ql = x[i].qs;
+        const uint8_t *qh = x[i].qh;
+        const float d   = fp16_to_fp32(x[i].d);
+        const float min = fp16_to_fp32(x[i].dmin);
+        uint8_t sc, m, u1 = 1, u2 = 2;
+        for (int j = 0, is = 0; j < QK_K; j += 64, is += 2) {
+            get_scale_min_k4(is + 0, x[i].scales, &sc, &m);
+            const float d1 = d * sc, m1 = min * m;
+            get_scale_min_k4(is + 1, x[i].scales, &sc, &m);
+            const float d2 = d * sc, m2 = min * m;
+            for (int l = 0; l < 32; l++) *y++ = d1 * ((ql[l] & 0xF) + (qh[l] & u1 ? 16 : 0)) - m1;
+            for (int l = 0; l < 32; l++) *y++ = d2 * ((ql[l] >> 4)  + (qh[l] & u2 ? 16 : 0)) - m2;
+            ql += 32;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+}
+
+void dequantize_row_q8_0(const block_q8_0 *x, float *y, int64_t k) {
+    const int64_t nb = k / QK8_0;
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = fp16_to_fp32(x[i].d);
+        for (int j = 0; j < QK8_0; j++) *y++ = d * x[i].qs[j];
+    }
+}
+
 int dequantize_row(uint32_t type, const void *src, float *dst, int64_t k) {
     switch (type) {
+    case GGML_TYPE_Q5_K: dequantize_row_q5_K(src, dst, k); return 0;
+    case GGML_TYPE_Q8_0: dequantize_row_q8_0(src, dst, k); return 0;
     case GGML_TYPE_F32:  memcpy(dst, src, (size_t)k * 4); return 0;
     case GGML_TYPE_F16:  { const uint16_t *s = src; for (int64_t i = 0; i < k; i++) dst[i] = fp16_to_fp32(s[i]); return 0; }
     case GGML_TYPE_BF16: { const uint16_t *s = src; for (int64_t i = 0; i < k; i++) dst[i] = bf16_to_fp32(s[i]); return 0; }
@@ -182,6 +214,49 @@ float vec_dot_q6_K_q8_K_ref(int64_t n, const block_q6_K *x, const block_q8_K *y)
             sc += 8;
         }
         sum += d * (float)sumi;
+    }
+    return sum;
+}
+
+float vec_dot_q5_K_q8_K_ref(int64_t n, const block_q5_K *x, const block_q8_K *y) {
+    const int64_t nb = n / QK_K;
+    float sum = 0;
+    for (int64_t i = 0; i < nb; i++) {
+        const float d    = fp16_to_fp32(x[i].d)    * y[i].d;
+        const float dmin = fp16_to_fp32(x[i].dmin) * y[i].d;
+        const uint8_t *q = x[i].qs, *qh = x[i].qh;
+        const int8_t  *a = y[i].qs;
+        int32_t sumi = 0, summ = 0;
+        for (int j = 0; j < 4; j++) {
+            uint8_t sc1, m1, sc2, m2;
+            get_scale_min_k4(2 * j + 0, x[i].scales, &sc1, &m1);
+            get_scale_min_k4(2 * j + 1, x[i].scales, &sc2, &m2);
+            int32_t s1 = 0, s2 = 0;
+            for (int l = 0; l < 32; l++) {
+                s1 += ((q[l] & 0xF) | (((qh[l] >> (2 * j))     & 1) << 4)) * a[l];
+                s2 += ((q[l] >> 4)  | (((qh[l] >> (2 * j + 1)) & 1) << 4)) * a[l + 32];
+            }
+            sumi += sc1 * s1 + sc2 * s2;
+            summ += m1 * (y[i].bsums[4 * j + 0] + y[i].bsums[4 * j + 1])
+                  + m2 * (y[i].bsums[4 * j + 2] + y[i].bsums[4 * j + 3]);
+            q += 32;
+            a += 64;
+        }
+        sum += d * (float)sumi - dmin * (float)summ;
+    }
+    return sum;
+}
+
+/* Q8_0 per Q8_K: 8 blocchi Q8_0 per ogni super-blocco Q8_K */
+float vec_dot_q8_0_q8_K_ref(int64_t n, const block_q8_0 *x, const block_q8_K *y) {
+    const int64_t nb = n / QK8_0;
+    float sum = 0;
+    for (int64_t b = 0; b < nb; b++) {
+        const block_q8_K *yb = &y[b / 8];
+        const int8_t *a = yb->qs + (b % 8) * QK8_0;
+        int32_t s = 0;
+        for (int l = 0; l < QK8_0; l++) s += x[b].qs[l] * a[l];
+        sum += fp16_to_fp32(x[b].d) * yb->d * (float)s;
     }
     return sum;
 }
@@ -312,6 +387,59 @@ float vec_dot_q6_K_q8_K_avx2(int64_t n, const block_q6_K *x, const block_q8_K *y
     return hsum_ps(acc);
 }
 
+/* Q5_K: come Q4_K, il quinto bit (qh) va a 16 nel byte: q in 0..31 */
+static inline void q5_unpack(const block_q5_K *x, __m256i w[8]) {
+    const __m256i m4 = _mm256_set1_epi8(0xF);
+    const __m256i m1 = _mm256_set1_epi8(1);
+    const __m256i hb = _mm256_loadu_si256((const __m256i *)x->qh);
+    for (int j = 0; j < 4; j++) {
+        const __m256i bits = _mm256_loadu_si256((const __m256i *)(x->qs + 32 * j));
+        const __m256i h0 = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hb, 2 * j), m1), 4);
+        const __m256i h1 = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(hb, 2 * j + 1), m1), 4);
+        w[2 * j]     = _mm256_or_si256(_mm256_and_si256(bits, m4), h0);
+        w[2 * j + 1] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(bits, 4), m4), h1);
+    }
+}
+
+float vec_dot_q5_K_q8_K_avx2(int64_t n, const block_q5_K *x, const block_q8_K *y) {
+    const int64_t nb = n / QK_K;
+    __m256 acc = _mm256_setzero_ps();
+    for (int64_t i = 0; i < nb; i++) {
+        const float d    = fp16_to_fp32(x[i].d)    * y[i].d;
+        const float dmin = fp16_to_fp32(x[i].dmin) * y[i].d;
+        uint8_t sc[8], mn[8];
+        for (int j = 0; j < 8; j++) get_scale_min_k4(j, x[i].scales, &sc[j], &mn[j]);
+        acc = _mm256_fnmadd_ps(_mm256_set1_ps(dmin), _mm256_cvtepi32_ps(q4_mins(mn, y[i].bsums)), acc);
+        __m256i w[8];
+        q5_unpack(&x[i], w);
+        __m256i sumi = _mm256_setzero_si256();
+        for (int j = 0; j < 8; j++) {
+            __m256i p = _mm256_maddubs_epi16(w[j], _mm256_loadu_si256((const __m256i *)(y[i].qs + 32 * j)));
+            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(p, _mm256_set1_epi16(sc[j])));
+        }
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc);
+    }
+    return hsum_ps(acc);
+}
+
+/* prodotto int8 con segno x int8 con segno su 32 byte -> 8 int32 (trucco abs/sign) */
+static inline __m256i dot_i8_32(__m256i w, __m256i a) {
+    const __m256i p = _mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(a, w));
+    return _mm256_madd_epi16(p, _mm256_set1_epi16(1));
+}
+
+float vec_dot_q8_0_q8_K_avx2(int64_t n, const block_q8_0 *x, const block_q8_K *y) {
+    const int64_t nb = n / QK8_0;
+    __m256 acc = _mm256_setzero_ps();
+    for (int64_t b = 0; b < nb; b++) {
+        const block_q8_K *yb = &y[b / 8];
+        const __m256i w = _mm256_loadu_si256((const __m256i *)x[b].qs);
+        const __m256i a = _mm256_loadu_si256((const __m256i *)(yb->qs + (b % 8) * QK8_0));
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(fp16_to_fp32(x[b].d) * yb->d), _mm256_cvtepi32_ps(dot_i8_32(w, a)), acc);
+    }
+    return hsum_ps(acc);
+}
+
 /*
  * Versioni "x4": una riga di pesi per 4 vettori di attivazioni. I pesi vengono
  * scompattati (nibble, bit alti, scale) una volta sola e riusati per i 4
@@ -382,6 +510,73 @@ static void vec_dot_q6_K_q8_K_x4(int64_t n, const block_q6_K *x, const block_q8_
     for (int t = 0; t < 4; t++) out[t] = hsum_ps(acc[t]);
 }
 
+static void vec_dot_q5_K_q8_K_x4(int64_t n, const block_q5_K *x, const block_q8_K *y0, size_t ystride, float *out) {
+    const int64_t nb = n / QK_K;
+    __m256 acc[4] = { _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps() };
+    for (int64_t i = 0; i < nb; i++) {
+        const float dx = fp16_to_fp32(x[i].d), dminx = fp16_to_fp32(x[i].dmin);
+        uint8_t sc[8], mn[8];
+        for (int j = 0; j < 8; j++) get_scale_min_k4(j, x[i].scales, &sc[j], &mn[j]);
+        __m256i w[8], s16[8];
+        q5_unpack(&x[i], w);
+        for (int j = 0; j < 8; j++) s16[j] = _mm256_set1_epi16(sc[j]);
+        const __m256i mins16 = mins_dup16(mn);
+        for (int t = 0; t < 4; t++) {
+            const block_q8_K *y = y0 + t * ystride + i;
+            acc[t] = _mm256_fnmadd_ps(_mm256_set1_ps(dminx * y->d), _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)y->bsums), mins16)), acc[t]);
+            __m256i sumi = _mm256_setzero_si256();
+            for (int j = 0; j < 8; j++) {
+                __m256i p = _mm256_maddubs_epi16(w[j], _mm256_loadu_si256((const __m256i *)(y->qs + 32 * j)));
+                sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(p, s16[j]));
+            }
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y->d), _mm256_cvtepi32_ps(sumi), acc[t]);
+        }
+    }
+    for (int t = 0; t < 4; t++) out[t] = hsum_ps(acc[t]);
+}
+
+static void vec_dot_q8_0_q8_K_x4(int64_t n, const block_q8_0 *x, const block_q8_K *y0, size_t ystride, float *out) {
+    const int64_t nb = n / QK8_0;
+    __m256 acc[4] = { _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps() };
+    for (int64_t b = 0; b < nb; b++) {
+        const __m256i w  = _mm256_loadu_si256((const __m256i *)x[b].qs);
+        const __m256i aw = _mm256_sign_epi8(w, w);
+        const float dx = fp16_to_fp32(x[b].d);
+        for (int t = 0; t < 4; t++) {
+            const block_q8_K *y = y0 + t * ystride + b / 8;
+            const __m256i a = _mm256_loadu_si256((const __m256i *)(y->qs + (b % 8) * QK8_0));
+            const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(a, w)), _mm256_set1_epi16(1));
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y->d), _mm256_cvtepi32_ps(p), acc[t]);
+        }
+    }
+    for (int t = 0; t < 4; t++) out[t] = hsum_ps(acc[t]);
+}
+
+void vec_dot_x4(uint32_t type, int64_t n, const void *x, const block_q8_K *y0, size_t ystride, float *out) {
+    switch (type) {
+    case GGML_TYPE_Q4_K: vec_dot_q4_K_q8_K_x4(n, x, y0, ystride, out); break;
+    case GGML_TYPE_Q5_K: vec_dot_q5_K_q8_K_x4(n, x, y0, ystride, out); break;
+    case GGML_TYPE_Q6_K: vec_dot_q6_K_q8_K_x4(n, x, y0, ystride, out); break;
+    case GGML_TYPE_Q8_0: vec_dot_q8_0_q8_K_x4(n, x, y0, ystride, out); break;
+    default: abort();
+    }
+}
+
+/* un vettore: dispatch per tipo dei pesi quantizzati */
+static inline float vec_dot_q(uint32_t type, int64_t n, const void *x, const block_q8_K *y) {
+    switch (type) {
+    case GGML_TYPE_Q4_K: return vec_dot_q4_K_q8_K_avx2(n, x, y);
+    case GGML_TYPE_Q5_K: return vec_dot_q5_K_q8_K_avx2(n, x, y);
+    case GGML_TYPE_Q6_K: return vec_dot_q6_K_q8_K_avx2(n, x, y);
+    case GGML_TYPE_Q8_0: return vec_dot_q8_0_q8_K_avx2(n, x, y);
+    default: abort();
+    }
+}
+
+static inline int is_quant_type(uint32_t t) {
+    return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q8_0;
+}
+
 /* una riga float per 4 vettori float */
 static void vec_dot_f32_x4(int64_t n, const float *w, const float *x0, size_t xstride, float *out) {
     __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
@@ -415,17 +610,10 @@ void matvec_q8(uint32_t type, const void *W, size_t row_bytes, int64_t rows, int
     const uint8_t *w = (const uint8_t *)W;
     const int nrows = (int)rows;
     int r;
-    if (type == GGML_TYPE_Q4_K) {
-        #pragma omp parallel for schedule(static)
-        for (r = 0; r < nrows; r++)
-            y[r] = vec_dot_q4_K_q8_K_avx2(cols, (const block_q4_K *)(w + (size_t)r * row_bytes), xq);
-    } else if (type == GGML_TYPE_Q6_K) {
-        #pragma omp parallel for schedule(static)
-        for (r = 0; r < nrows; r++)
-            y[r] = vec_dot_q6_K_q8_K_avx2(cols, (const block_q6_K *)(w + (size_t)r * row_bytes), xq);
-    } else {
-        abort(); /* tipo non gestito qui */
-    }
+    if (!is_quant_type(type)) abort(); /* tipo non gestito qui */
+    #pragma omp parallel for schedule(static)
+    for (r = 0; r < nrows; r++)
+        y[r] = vec_dot_q(type, cols, w + (size_t)r * row_bytes, xq);
 }
 
 /*
@@ -475,12 +663,9 @@ static void run_task(const mm_job *j, int r0, int r1) {
         const uint8_t *w = j->W + (size_t)r * j->row_bytes;
         int b = 0;
         float o4[4];
-        if (j->type == GGML_TYPE_Q4_K || j->type == GGML_TYPE_Q6_K) {
+        if (is_quant_type(j->type)) {
             for (; b + 4 <= j->n_tok; b += 4) {
-                if (j->type == GGML_TYPE_Q4_K)
-                    vec_dot_q4_K_q8_K_x4(j->cols, (const block_q4_K *)w, j->xq + b * j->xq_stride, j->xq_stride, o4);
-                else
-                    vec_dot_q6_K_q8_K_x4(j->cols, (const block_q6_K *)w, j->xq + b * j->xq_stride, j->xq_stride, o4);
+                vec_dot_x4(j->type, j->cols, w, j->xq + b * j->xq_stride, j->xq_stride, o4);
                 for (int t = 0; t < 4; t++) j->y[(b + t) * j->y_stride + r] = o4[t];
             }
         } else if (j->type == GGML_TYPE_F32 && j->cols % 8 == 0) {
@@ -490,14 +675,9 @@ static void run_task(const mm_job *j, int r0, int r1) {
             }
         }
         for (; b < j->n_tok; b++) {
-            float v;
-            switch (j->type) {
-            case GGML_TYPE_Q4_K: v = vec_dot_q4_K_q8_K_avx2(j->cols, (const block_q4_K *)w, j->xq + b * j->xq_stride); break;
-            case GGML_TYPE_Q6_K: v = vec_dot_q6_K_q8_K_avx2(j->cols, (const block_q6_K *)w, j->xq + b * j->xq_stride); break;
-            case GGML_TYPE_F32:  v = vec_dot_f32(j->cols, (const float *)w, j->xf + b * j->xf_stride); break;
-            default: abort();
-            }
-            j->y[b * j->y_stride + r] = v;
+            j->y[b * j->y_stride + r] = j->type == GGML_TYPE_F32
+                ? vec_dot_f32(j->cols, (const float *)w, j->xf + b * j->xf_stride)
+                : vec_dot_q(j->type, j->cols, w, j->xq + b * j->xq_stride);
         }
     }
 }

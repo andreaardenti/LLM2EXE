@@ -6,6 +6,8 @@ quando servono.
 
 Primo modello di riferimento: `Qwen3.6-35B-A3B` (architettura `qwen35moe`:
 Gated DeltaNet + attention ibrida, 256 esperti di cui 8 attivi per token).
+Modello grande provato: `Qwen3.5-397B-A17B` Q4_K_M (227 GB, piu' di tre volte
+la RAM), vedi "Modello piu' grande della RAM" sotto.
 
 ## Stato
 
@@ -17,6 +19,7 @@ Gated DeltaNet + attention ibrida, 256 esperti di cui 8 attivi per token).
 | 4 | Generazione e benchmark reale | fatto (greedy) |
 | 5 | Esperti su file separati + cache + lettura diretta da SSD | fatto |
 | 6 | Server compatibile OpenAI (per opencode) | fatto |
+| 7 | GGUF divisi in piu' file, kernel Q5_K / Q8_0, Qwen3.5-397B-A17B | fatto |
 
 ## Risultati attuali (Ryzen 7 8700G, solo CPU)
 
@@ -37,7 +40,7 @@ Gli esperti (20,2 GB dei 21,8 del modello) si copiano una volta in un file a
 parte, un record allineato a 4096 byte per esperto (gate, up e down vicini):
 
 ```powershell
-.\build\l2e_split.exe modello.gguf experts\modello.l2ex
+.\build\l2e_split.exe modello.gguf experts\modello.l2ex [--base experts\modello-base.gguf]
 .\build\l2e_run.exe modello.gguf -f prompt.txt --chat --experts experts\modello.l2ex --cache 8
 ```
 
@@ -48,8 +51,10 @@ asincrone senza buffer del sistema (molte richieste in coda insieme, ~6,5 GB/s).
 - **Generazione**: dopo aver scelto gli esperti di un layer, il router del layer
   successivo applicato allo stato corrente ne indovina gran parte; la lettura
   parte subito (`--prefetch 8`) e si sovrappone al calcolo.
-- **Prompt**: un blocco usa quasi tutti gli esperti di ogni layer, quindi si
-  legge in anticipo l'intero layer successivo mentre si calcola quello corrente.
+- **Prompt**: stessa idea per ogni token del blocco; si legge in anticipo
+  l'unione dei loro esperti probabili. Con un prompt corto sono pochi; da ~200
+  token in su e' praticamente tutto il layer, che allora si legge intero senza
+  calcolare la stima.
 - `--warm` riempie la cache all'avvio con una lettura sequenziale.
 - La cache minima e' di due layer (~1,4 GB).
 
@@ -78,6 +83,62 @@ Windows: se il GGUF ne esce (es. dopo aver usato molta RAM), il primo passaggio
 lo rilegge dal disco a pagine da 4 KB ed e' molto piu' lento. Con il file
 esperti questo non succede.
 
+## Modello piu' grande della RAM: Qwen3.5-397B-A17B
+
+Q4_K_M di unsloth, 6 file GGUF da 227 GB in tutto (64 GB di RAM). 60 layer,
+512 esperti di cui 10 attivi per token. Gli esperti sono Q4_K (gate, up) e
+Q5_K (down); il resto e' Q8_0.
+
+```powershell
+.\build\l2e_split.exe C:\llm\models\Qwen3.5-397B-A17B\Qwen3.5-397B-A17B-Q4_K_M-00001-of-00006.gguf experts\qwen35-397b.l2ex --base experts\qwen35-397b-base.gguf
+.\build\l2e_server.exe experts\qwen35-397b-base.gguf --experts experts\qwen35-397b.l2ex --cache 40 -b 2048 --name qwen3.5-397b
+```
+
+- Il GGUF si apre dalla prima parte; le altre si trovano da sole.
+- La conversione degli esperti richiede 14 minuti e scrive 217,5 GB, con un
+  record da 7,25 MB per esperto.
+- `--base` scrive anche un **GGUF base** di 9,8 GB, con metadati, tokenizer e
+  pesi non esperti. Base + `.l2ex` (227 GB in tutto, come l'originale) bastano
+  per usare il modello, quindi il GGUF originale non serve piu'.
+- Il base e' un GGUF standard: la libreria `gguf` di llama.cpp lo legge, e i
+  suoi 918 tensori sono identici all'originale. Ricorda la dimensione del GGUF
+  di partenza (`l2e.source_size`), cosi' un `.l2ex` di un altro modello viene
+  rifiutato.
+- Con il base l'uscita e' identica bit per bit a quella con il GGUF originale.
+- `--no-experts` scrive solo il base, se il `.l2ex` esiste gia'.
+- Senza `--experts`, il base da' un errore chiaro invece di partire senza esperti.
+
+### Verifiche
+
+- La dequantizzazione Q5_K e Q8_0 e' identica a quella della libreria `gguf`
+  di llama.cpp, anche sulle parti 2–6 del file.
+- La generazione greedy da' le stesse sequenze di llama.cpp su 5 prompt su 5.
+  Le differenze di log-probabilita' sono dello stesso ordine di quelle del 35B.
+- Perplexity sullo stesso testo: 7,17, contro 9,21 del 35B.
+
+### Velocita' (16 thread)
+
+| | LLM2EXE | llama.cpp (mmap, 8 thread) |
+|---|---|---|
+| Generazione, cache 16 GB | 2,1 token/s | 0,46 token/s |
+| Generazione, cache 32 GB | 2,4 token/s | |
+| Generazione, cache 40 GB | 2,6 token/s | |
+| Prompt 2048 token (`-b 2048`) | 16,8 token/s | |
+| Prompt 2048 token (`-b 512`) | 14,1 token/s | |
+
+**Generazione.** Circa l'89 % degli esperti e' gia' in cache. Il tetto
+dipende pero' dalla banda della RAM: ogni token legge ~9,5 GB di pesi non
+esperti e ~4,3 GB di esperti, il che limita la generazione a ~3,3 token/s anche
+senza attese sull'SSD.
+
+**Prompt.** Il limite e' il calcolo, con 17 miliardi di parametri attivi per
+token. Ogni blocco usa quasi tutti gli esperti di ogni layer, quindi blocchi
+piu' grandi (`-b 2048`) rileggono meno volte il file esperti.
+
+Un prompt di sistema da 10.000 token, come quello di opencode, richiede circa
+10 minuti la prima volta. Le richieste successive riusano il prompt gia'
+calcolato.
+
 ## Server per opencode (fase 6)
 
 ```powershell
@@ -92,8 +153,10 @@ API compatibile OpenAI: `GET /v1/models`, `POST /v1/chat/completions`
 `min_p`, `presence_penalty`, `max_tokens`, `seed`, `stream_options.include_usage`).
 
 - **Template**: quello Jinja del GGUF riscritto in C (`src/chat.c`); identico
-  a llama-server su 8 casi (`scripts\compare_template.py`), compresi cicli di
-  strumenti e testo Unicode.
+  a llama-server su 9 casi (`scripts\compare_template.py`), compresi cicli di
+  strumenti e testo Unicode. Le varianti Qwen3.5 e Qwen3.6 differiscono solo
+  nella scrittura dei parametri non stringa (`True`/`None` contro
+  `true`/`null`): il server la sceglie leggendo il template del GGUF.
 - **Chiamate a strumenti**: il modello scrive `<tool_call><function=...>
   <parameter=...>`; il server le converte in `tool_calls` OpenAI, con i tipi dei
   parametri presi dallo schema dello strumento.
@@ -169,7 +232,7 @@ Altre variabili:
 
 ## Struttura
 
-- `src/gguf.*`: lettura del file GGUF tramite mmap
+- `src/gguf.*`: lettura del file GGUF tramite mmap (anche diviso in piu' parti)
 - `src/quant.*`: (de)quantizzazione e prodotti scalari, versioni di riferimento e AVX2
 - `src/model.*`: forward pass qwen35moe (attention gated, Gated DeltaNet, MoE)
 - `src/expert_store.*`: file esperti, cache LRU, letture asincrone dall'SSD, prefetch

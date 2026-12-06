@@ -551,6 +551,10 @@ int main(int argc, char **argv) {
 
     static gguf_file f;
     if (gguf_open(&f, argv[1])) return 1;
+    {
+        const gguf_kv *kv = gguf_find_kv(&f, "tokenizer.chat_template");
+        if (kv && kv->type == GGUF_STRING) chat_set_template(kv->str, (size_t)kv->str_len);
+    }
     S.tk = tok_load(&f);
     S.m = model_load(&f, S.ctx, S.batch);
     if (!S.tk || !S.m) return 1;
@@ -558,6 +562,10 @@ int main(int argc, char **argv) {
     S.im_end = tok_find(S.tk, "<|im_end|>");
     S.eos = tok_eos(S.tk);
     S.rng = (uint64_t)time(NULL) * 2654435761ull + 12345;
+    if (!experts && !model_has_experts(S.m)) {
+        fprintf(stderr, "questo e' un GGUF base senza esperti: serve --experts <file.l2ex>\n");
+        return 1;
+    }
     if (experts) {
         S.m->xs = xs_open(experts, &f, (size_t)(cache_gb * 1073741824.0));
         if (!S.m->xs) return 1;

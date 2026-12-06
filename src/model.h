@@ -89,6 +89,8 @@ size_t model_rec_state_bytes(const model *m);
 void   model_rec_state_save(const model *m, void *dst);
 void   model_rec_state_load(model *m, const void *src);
 size_t model_kv_bytes(const model *m);   /* byte di k_cache (uguale per v_cache) */
+/* 1 se il GGUF contiene gli esperti; 0 se e' un GGUF base (servono da --experts) */
+int    model_has_experts(const model *m);
 
 /*
  * Elabora n token (n <= max_batch) alle posizioni pos0 .. pos0+n-1.

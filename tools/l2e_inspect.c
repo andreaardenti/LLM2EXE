@@ -15,7 +15,7 @@ int main(int argc, char **argv) {
     if (gguf_open(&f, argv[1])) return 1;
 
     printf("GGUF v%u  |  %llu metadati  |  %llu tensori  |  %.2f GB\n\n",
-           f.version, f.n_kv, f.n_tensors, f.size / 1e9);
+           f.version, f.n_kv, f.n_tensors, f.total_size / 1e9);
 
     for (uint64_t i = 0; i < f.n_kv; i++) {
         const gguf_kv *kv = &f.kv[i];

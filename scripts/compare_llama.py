@@ -4,6 +4,7 @@ di llama.cpp: stessi token di prompt, stessi passi; confronta il token scelto e
 le log-probabilita' dei top-K a ogni passo.
 
 uso: .venv\\Scripts\\python scripts\\compare_llama.py <file.gguf> <cartella bin di llama.cpp> [-n 32]
+         [--extra "--experts experts\\x.l2ex --cache 32"]   (opzioni in piu' per l2e_run)
 """
 import argparse
 import ast
@@ -34,16 +35,16 @@ def http(path, payload=None):
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", data=data,
                                  headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=600) as r:
+    with urllib.request.urlopen(req, timeout=3600) as r:
         return json.loads(r.read())
 
 
 def start_server(bin_dir, model):
     exe = os.path.join(bin_dir, "llama-server.exe")
     proc = subprocess.Popen([exe, "-m", model, "--port", str(PORT), "-c", "4096", "-t", "8",
-                             "-np", "1", "--no-webui"],
+                             "-np", "1", "--no-webui", "--no-warmup"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(300):
+    for _ in range(1800):   # i modelli piu' grandi della RAM ci mettono parecchio
         try:
             if http("/health").get("status") == "ok":
                 return proc
@@ -64,9 +65,9 @@ def llama_steps(ids, n, k):
     return steps
 
 
-def ours_steps(model, prompt_file, n, k, tmp):
+def ours_steps(model, prompt_file, n, k, tmp, extra):
     dump = os.path.join(tmp, "dump.jsonl")
-    r = subprocess.run([RUN, model, "-f", prompt_file, "-n", str(n), "--dump", dump, "--top", str(k)],
+    r = subprocess.run([RUN, model, "-f", prompt_file, "-n", str(n), "--dump", dump, "--top", str(k)] + extra,
                        capture_output=True)
     if r.returncode != 0:
         raise RuntimeError(r.stderr.decode("utf-8", "replace"))
@@ -82,6 +83,7 @@ def main():
     ap.add_argument("bin_dir")
     ap.add_argument("-n", type=int, default=32)
     ap.add_argument("-k", type=int, default=10)
+    ap.add_argument("--extra", default="")
     a = ap.parse_args()
 
     results = {}
@@ -94,12 +96,13 @@ def main():
             files[name] = p
             ids = ast.literal_eval(subprocess.run([TOK, a.model, "-f", p], capture_output=True,
                                                   text=True).stdout.strip())
-            steps, speed = ours_steps(a.model, p, a.n, a.k, tmp)
+            steps, speed = ours_steps(a.model, p, a.n, a.k, tmp, a.extra.split())
             results[name] = {"ids": ids, "ours": steps, "speed": speed}
             print(f"[LLM2EXE] {name}: {len(steps)} passi  {speed[0] if speed else ''}")
 
         # i risultati di llama.cpp sono deterministici: li salviamo e li riusiamo
-        cache_path = os.path.join(ROOT, "build", f"ref_llama_n{a.n}_k{a.k}.json")
+        stem = os.path.basename(a.model).split(".gguf")[0]
+        cache_path = os.path.join(ROOT, "build", f"ref_llama_{stem}_n{a.n}_k{a.k}.json")
         cache = {}
         if os.path.exists(cache_path):
             with open(cache_path) as f:

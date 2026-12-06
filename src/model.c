@@ -30,7 +30,7 @@ struct model_buffers {
     float *g, *u, *d;  block_q8_K *hq;   /* [B*n_used][ff], [B*n_used][n_embd] */
     float *sg, *su, *sd; block_q8_K *shq;/* esperto condiviso: [B][ff], [B][n_embd] */
     float *logits;                       /* [B][n_vocab] */
-    float *pf_x, *pf_r;                  /* prefetch: [n_embd], [n_expert] */
+    float *pf_x, *pf_r;                  /* prefetch: [B][n_embd], [B][n_expert] */
 };
 
 static void *zalloc(size_t n) {
@@ -47,6 +47,13 @@ static const gguf_tensor *need_t(gguf_file *f, const char *fmt, int il) {
     const gguf_tensor *t = gguf_find_tensor(f, name);
     if (!t) { fprintf(stderr, "model: manca il tensore %s\n", name); exit(1); }
     return t;
+}
+
+/* come need_t, ma il tensore puo' mancare (GGUF base senza esperti) */
+static const gguf_tensor *opt_t(gguf_file *f, const char *fmt, int il) {
+    char name[128];
+    snprintf(name, sizeof(name), fmt, il);
+    return gguf_find_tensor(f, name);
 }
 
 static int64_t kv_int(gguf_file *f, const char *key) {
@@ -122,9 +129,10 @@ model *model_load(gguf_file *f, int max_ctx, int max_batch) {
             L->k_norm = need_t(f, "blk.%d.attn_k_norm.weight", il);
         }
         L->gate_inp       = need_t(f, "blk.%d.ffn_gate_inp.weight", il);
-        L->gate_exps      = need_t(f, "blk.%d.ffn_gate_exps.weight", il);
-        L->up_exps        = need_t(f, "blk.%d.ffn_up_exps.weight", il);
-        L->down_exps      = need_t(f, "blk.%d.ffn_down_exps.weight", il);
+        /* nel GGUF base mancano: allora vengono dal file esperti (--experts) */
+        L->gate_exps      = opt_t(f, "blk.%d.ffn_gate_exps.weight", il);
+        L->up_exps        = opt_t(f, "blk.%d.ffn_up_exps.weight", il);
+        L->down_exps      = opt_t(f, "blk.%d.ffn_down_exps.weight", il);
         L->gate_shexp     = need_t(f, "blk.%d.ffn_gate_shexp.weight", il);
         L->up_shexp       = need_t(f, "blk.%d.ffn_up_shexp.weight", il);
         L->down_shexp     = need_t(f, "blk.%d.ffn_down_shexp.weight", il);
@@ -180,8 +188,8 @@ model *model_load(gguf_file *f, int max_ctx, int max_batch) {
     b->shq     = zalloc(sizeof(block_q8_K) * B * (ff / QK_K));
     b->sd      = zalloc(sizeof(float) * B * E);
     b->logits  = zalloc(sizeof(float) * B * (size_t)c->n_vocab);
-    b->pf_x    = zalloc(sizeof(float) * E);
-    b->pf_r    = zalloc(sizeof(float) * (size_t)c->n_expert);
+    b->pf_x    = zalloc(sizeof(float) * B * E);
+    b->pf_r    = zalloc(sizeof(float) * B * (size_t)c->n_expert);
     return m;
 }
 
@@ -215,6 +223,14 @@ void model_rec_state_load(model *m, const void *src) {
     memcpy(m->ssm_state, src, ssm_bytes(m));
     memcpy(m->conv_state, (const char *)src + ssm_bytes(m), conv_bytes(m));
 }
+int model_has_experts(const model *m) {
+    for (int il = 0; il < m->c.n_layer; il++) {
+        const layer_weights *L = &m->layers[il];
+        if (!L->gate_exps || !L->up_exps || !L->down_exps) return 0;
+    }
+    return 1;
+}
+
 size_t model_kv_bytes(const model *m) {
     return sizeof(float) * m->n_attn_layers * (size_t)m->max_ctx * m->c.n_head_kv * m->c.head_dim;
 }
@@ -719,6 +735,69 @@ static void delta_net(model *m, const layer_weights *L, int n) {
 
 /* ======================================================================= MoE */
 
+/* indici dei k valori piu' grandi di r[0..ne), dal maggiore (a parita', l'indice
+   piu' basso, come la ricerca lineare usata prima); k <= 64 */
+static void top_k(const float *r, int ne, int k, int *out) {
+    float v[64];
+    int nk = 0;
+    for (int e = 0; e < ne; e++) {
+        if (nk == k && !(r[e] > v[k - 1])) continue;
+        int p = nk < k ? nk++ : k - 1;
+        while (p > 0 && r[e] > v[p - 1]) { v[p] = v[p - 1]; out[p] = out[p - 1]; p--; }
+        v[p] = r[e];
+        out[p] = e;
+    }
+}
+
+/*
+ * Prefetch degli esperti del layer il1: il suo router applicato allo stato
+ * attuale (b->x, normalizzato con il post_norm di il1) indovina gran parte
+ * degli esperti che sceglieranno i token. La lettura parte subito e si
+ * sovrappone al calcolo.
+ *   1 token: i migliori m->prefetch esperti, in ordine di punteggio.
+ *   blocco:  l'unione dei migliori max(prefetch, n_used) di ogni token; con un
+ *            prompt lungo e' quasi tutto il layer, con uno corto molto meno.
+ * Serve spazio in cache per due layer interi, altrimenti il prefetch
+ * scarterebbe esperti ancora utili.
+ */
+static void prefetch_guess(model *m, int il1, int n) {
+    const model_config *c = &m->c;
+    model_buffers *b = m->b;
+    const int E = c->n_embd, ne = c->n_expert;
+    if (!m->xs || m->prefetch <= 0 || xs_n_slots(m->xs) < 2 * ne + 64) return;
+    const layer_weights *L1 = &m->layers[il1];
+    const gguf_tensor *R = L1->gate_inp;
+    int k = n == 1 || m->prefetch > c->n_expert_used ? m->prefetch : c->n_expert_used;
+    if (k > 64) k = 64;
+    if (n * k > 4 * ne) {
+        /* blocco lungo: l'unione sarebbe quasi tutto il layer, e calcolarla
+           costa un secondo router su tutti i token */
+        int all[1024];
+        for (int e = 0; e < ne; e++) all[e] = e;
+        xs_prefetch(m->xs, il1, all, ne);
+        return;
+    }
+    int t;
+    #pragma omp parallel for if (n > 4)
+    for (t = 0; t < n; t++) rmsnorm(b->pf_x + (size_t)t * E, b->x + (size_t)t * E, F(L1->post_norm), E, c->rms_eps);
+    if (n == 1 || R->type != GGML_TYPE_F32) {
+        for (t = 0; t < n; t++)
+            matvec(R->type, R->data, R->row_bytes, ne, E, b->pf_x + (size_t)t * E, b->pf_r + (size_t)t * ne);
+    } else {
+        mm_job j = job(R, -1, n, NULL, b->pf_x, E, b->pf_r, ne);
+        run_jobs(&j, 1);
+    }
+    /* i migliori k di ogni token (in ordine), messi in b->pf_x come interi */
+    int *top = (int *)b->pf_x;
+    #pragma omp parallel for if (n > 16)
+    for (t = 0; t < n; t++) top_k(b->pf_r + (size_t)t * ne, ne, k, top + (size_t)t * k);
+    int ids[1024], np = 0;
+    uint8_t mark[1024] = {0};
+    for (int i = 0; i < n * k; i++)
+        if (!mark[top[i]]) { mark[top[i]] = 1; ids[np++] = top[i]; }
+    xs_prefetch(m->xs, il1, ids, np);
+}
+
 static void moe(model *m, const layer_weights *L, int n) {
     double prof_t = l2e_time();
     const model_config *c = &m->c;
@@ -738,24 +817,18 @@ static void moe(model *m, const layer_weights *L, int n) {
 
     /* 2) per token: i migliori nu esperti, pesi = softmax sui selezionati */
     int count[1024] = {0};
-    for (int t = 0; t < n; t++) {
+    int t;
+    #pragma omp parallel for if (n > 16)
+    for (t = 0; t < n; t++) {
         const float *r = b->router + (size_t)t * ne;
         int *sel = b->sel + t * nu;
         float *ws = b->wsel + t * nu;
-        for (int s = 0; s < nu; s++) {
-            int best = -1;
-            for (int e = 0; e < ne; e++) {
-                int taken = 0;
-                for (int q = 0; q < s; q++) taken |= sel[q] == e;
-                if (!taken && (best < 0 || r[e] > r[best])) best = e;
-            }
-            sel[s] = best;
-            count[best]++;
-        }
+        top_k(r, ne, nu, sel);
         float sum = 0;
         for (int s = 0; s < nu; s++) { ws[s] = expf(r[sel[s]] - r[sel[0]]); sum += ws[s]; }
         for (int s = 0; s < nu; s++) ws[s] /= sum;
     }
+    for (int i = 0; i < n * nu; i++) count[b->sel[i]]++;
 
     /* 3) raggruppa per esperto: ogni esperto attivo viene letto una volta sola
           per tutti i token che lo usano */
@@ -769,12 +842,17 @@ static void moe(model *m, const layer_weights *L, int n) {
             b->slot_of[t * nu + s] = slot;
             b->slot_tok[slot] = t;
         }
+    /* copia in float solo se serve (esperti F32 o L2E_EXACT): con un blocco
+       lungo sono centinaia di MB per layer */
+    const int il_ = (int)(L - m->layers);
+    const uint32_t gtype = m->xs ? xs_layer(m->xs, il_)->type[XS_GATE] : L->gate_exps->type;
+    const int need_f = exact_mode() || gtype == GGML_TYPE_F32;
     int sl;
     #pragma omp parallel for if (n_slots > 16)
     for (sl = 0; sl < n_slots; sl++) {
         const int t = b->slot_tok[sl];
         memcpy(b->xe + (size_t)sl * bpr, b->xq + (size_t)t * bpr, sizeof(block_q8_K) * bpr);
-        memcpy(b->xef + (size_t)sl * E, b->xn + (size_t)t * E, sizeof(float) * E);
+        if (need_f) memcpy(b->xef + (size_t)sl * E, b->xn + (size_t)t * E, sizeof(float) * E);
     }
 
     /* esperti dal file separato: quelli mancanti si leggono dall'SSD */
@@ -792,31 +870,7 @@ static void moe(model *m, const layer_weights *L, int n) {
         /* prefetch: il router del layer successivo applicato allo stato attuale
            indovina quasi sempre gran parte dei suoi esperti; la lettura parte
            subito e si sovrappone al calcolo di questo layer e del prossimo mixer */
-        /* serve spazio per due layer interi, altrimenti il prefetch scarta esperti ancora utili */
-        const int room = xs_n_slots(m->xs) >= 2 * ne + 64;
-        if (room && n > 1 && il + 1 < c->n_layer) {
-            /* blocco di prompt: servira' quasi tutto il layer successivo; lo si
-               legge mentre si calcola questo (lettura ~80 ms, calcolo ~150 ms) */
-            int all[1024];
-            for (int e = 0; e < ne; e++) all[e] = e;
-            xs_prefetch(m->xs, il + 1, all, ne);
-        }
-        if (room && m->prefetch > 0 && n == 1 && il + 1 < c->n_layer) {
-            const layer_weights *L1 = &m->layers[il + 1];
-            rmsnorm(b->pf_x, b->x, F(L1->post_norm), E, c->rms_eps);
-            matvec(L1->gate_inp->type, L1->gate_inp->data, L1->gate_inp->row_bytes, ne, E, b->pf_x, b->pf_r);
-            int pids[64], np = m->prefetch < 64 ? m->prefetch : 64;
-            for (int s = 0; s < np; s++) {
-                int best = -1;
-                for (int e = 0; e < ne; e++) {
-                    int taken = 0;
-                    for (int q = 0; q < s; q++) taken |= pids[q] == e;
-                    if (!taken && (best < 0 || b->pf_r[e] > b->pf_r[best])) best = e;
-                }
-                pids[s] = best;
-            }
-            xs_prefetch(m->xs, il + 1, pids, np);
-        }
+        if (il + 1 < c->n_layer) prefetch_guess(m, il + 1, n);
     }
 
     static mm_job jobs[2 * 1024 + 1];
@@ -844,7 +898,6 @@ static void moe(model *m, const layer_weights *L, int n) {
         for (int i = 0; i < ff; i++) g[i] = silu(g[i]) * u[i];
         quantize_row_q8_K(g, b->hq + (size_t)sl * (ff / QK_K), ff);
     }
-    int t;
     #pragma omp parallel for if (n > 4)
     for (t = 0; t < n; t++) {
         float *g = b->sg + (size_t)t * sff;
@@ -888,15 +941,11 @@ float *model_forward_batch(model *m, const int32_t *tokens, int n, int pos0, int
     if (n < 1 || n > m->max_batch) { fprintf(stderr, "model: blocco di %d token non valido\n", n); exit(1); }
     if (pos0 + n > m->max_ctx) { fprintf(stderr, "model: contesto pieno (%d)\n", m->max_ctx); exit(1); }
 
-    if (m->xs && n > 1 && xs_n_slots(m->xs) >= 2 * c->n_expert + 64) {
-        /* prompt: il layer 0 si legge mentre si calcola il suo mixer */
-        int all[1024];
-        for (int e = 0; e < c->n_expert; e++) all[e] = e;
-        xs_prefetch(m->xs, 0, all, c->n_expert);
-    }
     for (int t = 0; t < n; t++)
         dequantize_row(m->tok_embd->type, m->tok_embd->data + (size_t)tokens[t] * m->tok_embd->row_bytes,
                        b->x + (size_t)t * E, E);
+    /* il layer 0 si legge mentre si calcola il suo mixer (stima dagli embedding) */
+    if (m->xs) prefetch_guess(m, 0, n);
 
     int t;
     for (int il = 0; il < c->n_layer; il++) {
