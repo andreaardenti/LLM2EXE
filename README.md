@@ -94,7 +94,9 @@ architettura e tipi di un file.
    ```
 
    Aggiungi `--gpu` se hai una scheda video dedicata. Con `-t N` scegli i
-   thread: di solito conviene usare tutti i thread logici.
+   thread: di solito conviene usare tutti i thread logici. Per collegare
+   opencode, segui "Usare il modello con opencode" piu' sotto; il file di
+   configurazione d'esempio e' `opencode.json` nello zip.
 
 Lo zip contiene:
 
@@ -108,6 +110,7 @@ Lo zip contiene:
 | `l2e_bench.exe` | Banda della RAM e velocita' dei kernel |
 | `test_kernels.exe`, `test_gpu.exe` | Verificano CPU e GPU su questa macchina |
 | `vcomp140.dll` | Runtime OpenMP di Microsoft, va tenuto vicino agli exe |
+| `opencode.json` | Configurazione d'esempio per opencode |
 
 ## Stato
 
@@ -319,15 +322,84 @@ API compatibile OpenAI: `GET /v1/models`, `POST /v1/chat/completions`
   le richieste brevi di opencode (titoli) non si cancellano a vicenda.
 - Le richieste si servono una alla volta.
 
-Prova con opencode (in WSL, rete `mirrored`): basta aggiungere un provider
+### Usare il modello con opencode
 
-```json
-"llm2exe": {
-  "npm": "@ai-sdk/openai-compatible",
-  "options": { "baseURL": "http://localhost:8091/v1", "apiKey": "local" },
-  "models": { "qwen3.6-35b-a3b": { "tool_call": true, "limit": { "context": 65536, "output": 16384 } } }
-}
+[opencode](https://opencode.ai) parla con `l2e_server` come con qualsiasi
+server compatibile OpenAI. Servono due cose: il server avviato e un
+`opencode.json` che lo descrive.
+
+**1. Avvia il server** in un terminale PowerShell e lascialo aperto. `--name`
+e' il nome del modello che opencode chiedera'.
+
+```powershell
+# Qwen3.6-35B-A3B, contesto 64k
+.\l2e_server.exe experts\qwen36-35b-base.gguf --experts experts\qwen36-35b.l2ex --cache 8 -c 65536 --port 8091 --name qwen3.6-35b-a3b
+
+# Qwen3.5-397B-A17B, contesto 128k, con scheda video dedicata
+.\l2e_server.exe experts\qwen35-397b-base.gguf --experts experts\qwen35-397b.l2ex --cache 24 -b 2048 -t 16 --gpu -c 131072 --port 8091 --name qwen3.5-397b
 ```
+
+Il server e' pronto quando scrive `[in ascolto su http://127.0.0.1:8091/v1 ...]`.
+Si puo' provare con `curl http://localhost:8091/v1/models`.
+
+**2. Configura opencode** copiando [examples/opencode.json](examples/opencode.json):
+
+- **solo per un progetto:** nella cartella del progetto, come `opencode.json`;
+- **per tutti i progetti:** il blocco `llm2exe` va aggiunto a `"provider"` in
+  `~/.config/opencode/opencode.json`, cioe'
+  `%USERPROFILE%\.config\opencode\opencode.json` su Windows.
+
+Nel file:
+- `model` e' il modello predefinito delle sessioni. Il nome dopo `llm2exe/`
+  deve essere quello dato con `--name` al server.
+- `small_model` serve a opencode per i titoli delle sessioni. E' lo stesso
+  modello con il ragionamento spento, quindi risponde subito; il server lo
+  tiene in uno slot separato (`--slots 2`) per non perdere il prompt gia'
+  calcolato della conversazione.
+- `limit.context` deve essere al massimo il `-c` del server.
+- I timeout sono in millisecondi e molto alti. Con il 397B la prima risposta
+  puo' arrivare dopo minuti, e senza questi valori opencode interrompe la
+  richiesta.
+
+**3. Avvia opencode nella cartella del progetto:**
+
+```powershell
+cd C:\percorso\del\progetto
+opencode          # interfaccia nel terminale
+opencode web      # interfaccia nel browser
+```
+
+Con `opencode web` si apre la pagina indicata, per esempio
+`http://127.0.0.1:4096`. Per usare la configurazione:
+- se e' nel progetto, aggiungi quella cartella a sinistra in
+  **Progetti → Aggiungi progetto**, poi apri **Nuova sessione**;
+- se e' globale, va bene qualunque progetto.
+
+Il modello si vede accanto alla casella del prompt. Per cambiarlo, scrivi
+`/model` (oppure Ctrl+') e scegli "Qwen3.5 397B-A17B (LLM2EXE)" o
+"Qwen3.6 35B-A3B (LLM2EXE)".
+
+**Se opencode gira in WSL e il server su Windows**, `localhost` funziona solo
+con la rete `mirrored` di WSL. Per attivarla, aggiungi in
+`%USERPROFILE%\.wslconfig`:
+
+```ini
+[wsl2]
+networkingMode=mirrored
+```
+
+poi esegui `wsl --shutdown`. Senza `mirrored`, in `baseURL` va l'indirizzo IP
+di Windows visto da WSL al posto di `localhost`.
+
+**Tempi.** opencode manda circa 10.000 token di istruzioni a ogni sessione nuova.
+
+| Modello | Prima risposta | Richieste successive | Generazione |
+|---|---|---|---|
+| 35B | ~2 minuti | pochi secondi | ~17 token/s |
+| 397B con `--gpu` | ~4 minuti | pochi secondi | ~2 token/s |
+| 397B solo CPU | ~10 minuti | pochi secondi | ~2 token/s |
+
+Le richieste successive sono veloci perche' il server riusa il prompt.
 
 Sessione reale di opencode (scrive un file e lo esegue con `bash`):
 
