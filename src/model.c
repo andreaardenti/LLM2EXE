@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Forward pass di qwen35moe su blocchi di token.
  * Riferimento: llama.cpp src/models/qwen35moe.cpp e delta-net-base.cpp (MIT).
  */
@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "expert_store.h"
+#include "gpu.h"
 #include "model.h"
 #include "util.h"
 
@@ -32,6 +33,12 @@ struct model_buffers {
     float *logits;                       /* [B][n_vocab] */
     float *pf_x, *pf_r;                  /* prefetch: [B][n_embd], [B][n_expert] */
 };
+
+struct moe_gpu;
+static void moe_gpu_free(struct moe_gpu *g);
+/* una proiezione da fare sulla GPU: y[t][0..rows) = W . x[t] */
+typedef struct { const gguf_tensor *W; float *y; size_t y_stride; } gproj;
+static int gpu_proj(model *m, const float *x, int n, int K, const gproj *P, int np);
 
 static void *zalloc(size_t n) {
     void *p = l2e_alloc(n);
@@ -202,6 +209,7 @@ void model_free(model *m) {
                      b->pf_x, b->pf_r };
     for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) l2e_free(bufs[i]);
     free(b);
+    if (m->gpu) { moe_gpu_free(m->gpu); gpu_shutdown(); }
     l2e_free(m->k_cache); l2e_free(m->v_cache); l2e_free(m->ssm_state); l2e_free(m->conv_state);
     free(m->layers);
     free(m);
@@ -247,7 +255,7 @@ static inline const float *F(const gguf_tensor *t) { return (const float *)t->da
 
 const char *model_prof_names[P_COUNT] = {
     "att proiezioni", "att nucleo", "att uscita", "DN proiezioni", "DN conv+norm", "DN ricorrenza", "DN uscita",
-    "MoE router+gruppi", "MoE attesa SSD", "MoE gate/up", "MoE attivazione", "MoE down", "MoE somma",
+    "MoE router+gruppi", "MoE attesa SSD", "MoE gate/up", "MoE attivazione", "MoE down", "MoE somma", "GPU copia in appoggio", "GPU attesa PCIe", "GPU proiezioni",
 };
 
 /* cronometro delle sotto-fasi: accumula il tempo trascorso dall'ultimo PROF */
@@ -572,13 +580,16 @@ static void attention(model *m, const layer_weights *L, int n, int pos0) {
     float *vbase = m->v_cache + (size_t)L->cache_idx * m->max_ctx * kv_dim;
     float *kc = kbase + (size_t)pos0 * kv_dim, *vc = vbase + (size_t)pos0 * kv_dim;
 
-    quant_rows(b->xn, n, E, b->xq);
-    mm_job jobs[3] = {
-        job(L->wq, -1, n, b->xq, b->xn, E, b->qfull, qf_dim),   /* per testa: [q | gate] */
-        job(L->wk, -1, n, b->xq, b->xn, E, kc, kv_dim),
-        job(L->wv, -1, n, b->xq, b->xn, E, vc, kv_dim),
-    };
-    run_jobs(jobs, 3);
+    const gproj gp[3] = { { L->wq, b->qfull, (size_t)qf_dim }, { L->wk, kc, (size_t)kv_dim }, { L->wv, vc, (size_t)kv_dim } };
+    if (gpu_proj(m, b->xn, n, E, gp, 3)) {
+        quant_rows(b->xn, n, E, b->xq);
+        mm_job jobs[3] = {
+            job(L->wq, -1, n, b->xq, b->xn, E, b->qfull, qf_dim),   /* per testa: [q | gate] */
+            job(L->wk, -1, n, b->xq, b->xn, E, kc, kv_dim),
+            job(L->wv, -1, n, b->xq, b->xn, E, vc, kv_dim),
+        };
+        run_jobs(jobs, 3);
+    }
     PROF(P_ATT_PROJ);
 
     /* norme per testa e RoPE */
@@ -613,9 +624,12 @@ static void attention(model *m, const layer_weights *L, int n, int pos0) {
     (void)group;
 
     PROF(P_ATT_CORE);
-    quant_rows(b->ao, n, nh * hd, b->aoq);
-    mm_job jo = job(L->wo, -1, n, b->aoq, b->ao, (size_t)nh * hd, b->out, E);
-    run_jobs(&jo, 1);
+    const gproj go = { L->wo, b->out, (size_t)E };
+    if (gpu_proj(m, b->ao, n, nh * hd, &go, 1)) {
+        quant_rows(b->ao, n, nh * hd, b->aoq);
+        mm_job jo = job(L->wo, -1, n, b->aoq, b->ao, (size_t)nh * hd, b->out, E);
+        run_jobs(&jo, 1);
+    }
     PROF(P_ATT_OUT);
 }
 
@@ -630,14 +644,18 @@ static void delta_net(model *m, const layer_weights *L, int n) {
     const int key_dim = nk * dk, value_dim = nv * dv, cdim = conv_dim_of(c);
     const int K = c->conv_kernel;
 
-    quant_rows(b->xn, n, E, b->xq);
-    mm_job jobs[4] = {
-        job(L->wqkv,      -1, n, b->xq, b->xn, E, b->qkv,   cdim),   /* [q | k | v] */
-        job(L->wgate,     -1, n, b->xq, b->xn, E, b->z,     value_dim),
-        job(L->ssm_beta,  -1, n, b->xq, b->xn, E, b->beta,  nv),
-        job(L->ssm_alpha, -1, n, b->xq, b->xn, E, b->alpha, nv),
-    };
-    run_jobs(jobs, 4);
+    const gproj gp[4] = { { L->wqkv, b->qkv, (size_t)cdim }, { L->wgate, b->z, (size_t)value_dim },
+                          { L->ssm_beta, b->beta, (size_t)nv }, { L->ssm_alpha, b->alpha, (size_t)nv } };
+    if (gpu_proj(m, b->xn, n, E, gp, 4)) {
+        quant_rows(b->xn, n, E, b->xq);
+        mm_job jobs[4] = {
+            job(L->wqkv,      -1, n, b->xq, b->xn, E, b->qkv,   cdim),   /* [q | k | v] */
+            job(L->wgate,     -1, n, b->xq, b->xn, E, b->z,     value_dim),
+            job(L->ssm_beta,  -1, n, b->xq, b->xn, E, b->beta,  nv),
+            job(L->ssm_alpha, -1, n, b->xq, b->xn, E, b->alpha, nv),
+        };
+        run_jobs(jobs, 4);
+    }
     PROF(P_DN_PROJ);
 
     /* convoluzione causale per canale (kernel K) + SiLU; lo stato tiene gli
@@ -727,9 +745,12 @@ static void delta_net(model *m, const layer_weights *L, int n) {
     }
 
     PROF(P_DN_REC);
-    quant_rows(b->ao, n, value_dim, b->aoq);
-    mm_job jo = job(L->ssm_out, -1, n, b->aoq, b->ao, value_dim, b->out, E);
-    run_jobs(&jo, 1);
+    const gproj go = { L->ssm_out, b->out, (size_t)E };
+    if (gpu_proj(m, b->ao, n, value_dim, &go, 1)) {
+        quant_rows(b->ao, n, value_dim, b->aoq);
+        mm_job jo = job(L->ssm_out, -1, n, b->aoq, b->ao, value_dim, b->out, E);
+        run_jobs(&jo, 1);
+    }
     PROF(P_DN_OUT);
 }
 
@@ -798,6 +819,418 @@ static void prefetch_guess(model *m, int il1, int n) {
     xs_prefetch(m->xs, il1, ids, np);
 }
 
+/* ===================================================== esperti sulla GPU */
+
+/*
+ * Per un blocco lungo quasi tutti gli esperti di un layer sono attivi: i loro
+ * pesi (gia' in RAM nella cache dell'expert store) passano sulla GPU a gruppi
+ * di MG_CHUNK esperti. Due buffer sulla GPU e due di appoggio in RAM visibile
+ * dalla GPU: mentre la GPU calcola un gruppo, la CPU copia il successivo in
+ * appoggio e il motore di copia lo trasferisce su PCIe.
+ * Attivazioni: X raccolta per esperto e quantizzata in int8 sulla GPU, poi
+ * gate/up, silu(gate)*up, down e la somma pesata per token; alla CPU torna
+ * solo la somma (n x n_embd).
+ */
+enum { MG_CHUNK = 64 };
+
+struct moe_gpu {
+    size_t stride;                       /* byte tra un esperto e l'altro nei buffer dei pesi */
+    gpu_buf *hx, *hidx, *hslot, *hw, *hout, *hy;     /* visibili dalla CPU */
+    size_t max_in, max_out;              /* float per token: ingresso e uscite delle proiezioni */
+    gpu_buf *xq, *xd, *gu, *hq, *hd, *d;             /* sulla GPU */
+    gpu_buf *dx, *didx, *dslot, *dw, *dout;          /* copie sulla GPU dei buffer visibili dalla CPU:
+                                                        gli shader non leggono attraverso il PCIe */
+    gpu_buf *wdev[2], *wst[2];
+    uint64_t up[2], comp[2];
+    /* ritmi misurati (medie mobili), per dividere gli esperti tra CPU e GPU */
+    double t_tok;                        /* CPU: secondi per token-esperto */
+    double t_exp;                        /* CPU: secondi fissi per esperto */
+    double t_gpu;                        /* GPU: secondi per esperto (PCIe + calcolo) */
+    double t_shared;                     /* CPU: esperto condiviso */
+};
+
+static size_t xs_rec_bytes(const xs_layer_desc *D) {
+    size_t r = 0;
+    for (int p = 0; p < 3; p++) {
+        const size_t e = D->part_off[p] + (size_t)D->rows[p] * D->row_bytes[p];
+        if (e > r) r = e;
+    }
+    return r;
+}
+
+static void moe_gpu_free(struct moe_gpu *g) {
+    if (!g) return;
+    gpu_buf *bs[] = { g->dx, g->didx, g->dslot, g->dw, g->dout, g->hx, g->hidx, g->hslot, g->hw, g->hout, g->hy, g->xq, g->xd, g->gu, g->hq, g->hd, g->d,
+                      g->wdev[0], g->wdev[1], g->wst[0], g->wst[1] };
+    for (size_t i = 0; i < sizeof(bs) / sizeof(bs[0]); i++) gpu_free(bs[i]);
+    free(g);
+}
+
+int model_gpu_init(model *m, int device, int min_batch) {
+    const model_config *c = &m->c;
+    if (!m->xs) { fprintf(stderr, "gpu: per ora serve il file esperti (--experts)\n"); return -1; }
+    if (gpu_init(device)) return -1;
+    const gpu_info *gi = gpu_get_info();
+    if (!gi->int_dot) { fprintf(stderr, "gpu: %s non ha il prodotto int8\n", gi->name); gpu_shutdown(); return -1; }
+    size_t stride = 0;
+    for (int il = 0; il < c->n_layer; il++) {
+        const xs_layer_desc *D = xs_layer(m->xs, il);
+        for (int p = 0; p < 3; p++)
+            if (!gpu_type_ok(D->type[p])) {
+                fprintf(stderr, "gpu: tipo %s degli esperti non gestito\n", ggml_type_name(D->type[p]));
+                gpu_shutdown();
+                return -1;
+            }
+        const size_t r = (xs_rec_bytes(D) + 255) & ~(size_t)255;
+        if (r > stride) stride = r;
+    }
+    struct moe_gpu *g = (struct moe_gpu *)calloc(1, sizeof(*g));
+    g->stride = stride;
+    const size_t B = (size_t)m->max_batch, E = (size_t)c->n_embd, ff = (size_t)c->expert_ff;
+    const size_t BU = B * (size_t)c->n_expert_used;
+    int ok = 1;
+#define GA(v, n, h) do { if (ok && !((v) = gpu_alloc((n), (h)))) ok = 0; } while (0)
+    /* proiezioni del mixer: ingresso fino a n_head*head_dim o n_v_heads*head_v_dim,
+       uscite di un gruppo (qkv + gate + beta + alpha, oppure q + k + v) */
+    const size_t mix_in = (size_t)c->n_head * c->head_dim > (size_t)c->n_v_heads * c->head_v_dim
+                        ? (size_t)c->n_head * c->head_dim : (size_t)c->n_v_heads * c->head_v_dim;
+    const size_t out_dn = (size_t)conv_dim_of(c) + (size_t)c->n_v_heads * c->head_v_dim + 2 * (size_t)c->n_v_heads;
+    const size_t out_at = 2 * (size_t)c->n_head * c->head_dim + 2 * (size_t)c->n_head_kv * c->head_dim;
+    g->max_in = mix_in > E ? mix_in : E;
+    g->max_out = out_dn > out_at ? out_dn : out_at;
+    if (g->max_out < E) g->max_out = E;
+    if (g->max_out > BU * E / B) { fprintf(stderr, "gpu: uscite delle proiezioni troppo grandi\n"); free(g); gpu_shutdown(); return -1; }
+    GA(g->hx, sizeof(float) * B * g->max_in, 1);
+    GA(g->hy, sizeof(float) * B * g->max_out, 1);
+    GA(g->dx, sizeof(float) * B * g->max_in, 0);
+    GA(g->didx, sizeof(int) * BU, 0);
+    GA(g->dslot, sizeof(int) * BU, 0);
+    GA(g->dw, sizeof(float) * BU, 0);
+    GA(g->dout, sizeof(float) * B * E, 0);
+    GA(g->hidx, sizeof(int) * BU, 1);
+    GA(g->hslot, sizeof(int) * BU, 1);
+    GA(g->hw, sizeof(float) * BU, 1);
+    GA(g->hout, sizeof(float) * B * E, 1);
+    GA(g->xq, BU * E, 0);
+    GA(g->xd, sizeof(float) * 2 * BU * (E / 32), 0);
+    GA(g->gu, sizeof(float) * BU * 2 * ff, 0);
+    GA(g->hq, BU * ff, 0);
+    GA(g->hd, sizeof(float) * 2 * BU * (ff / 32), 0);
+    GA(g->d, sizeof(float) * BU * E, 0);
+    for (int i = 0; i < 2; i++) {
+        GA(g->wdev[i], MG_CHUNK * stride, 0);
+        GA(g->wst[i], MG_CHUNK * stride, 1);
+    }
+#undef GA
+    if (!ok) { moe_gpu_free(g); gpu_shutdown(); return -1; }
+    const double act = (BU * E + sizeof(float) * 2 * BU * (E / 32) + sizeof(float) * BU * 2 * ff + BU * ff
+                        + sizeof(float) * 2 * BU * (ff / 32) + sizeof(float) * BU * E) / 1073741824.0;
+    fprintf(stderr, "[gpu: %s, %.2f GB per le attivazioni + %.2f GB per i pesi (2 gruppi da %d esperti), da %d token]\n",
+            gi->name, act, 2.0 * MG_CHUNK * stride / 1073741824.0, MG_CHUNK, min_batch);
+    g->t_tok = 40e-6;
+    g->t_exp = 0.1e-3;
+    g->t_gpu = 1.2e-3;
+    g->t_shared = 0.04;
+    m->gpu = g;
+    m->gpu_min_batch = min_batch;
+    return 0;
+}
+
+/* Esperti attivi ids[0..na) (in ordine crescente: i loro slot sono contigui).
+   Invia tutto il lavoro alla GPU e ritorna il gruppo da aspettare; il
+   risultato (somma pesata degli esperti per token) sara' in m->gpu->hout. */
+static uint64_t moe_gpu_run(model *m, const layer_weights *L, int n, const int *ids, int na,
+                            const int *offset, const int *count, const uint8_t *const *rec, int n_slots,
+                            const unsigned char *on_cpu, int (*cpu_task)(void *), void *cpu_ctx) {
+    const model_config *c = &m->c;
+    model_buffers *b = m->b;
+    struct moe_gpu *g = m->gpu;
+    const int E = c->n_embd, ff = c->expert_ff, nu = c->n_expert_used;
+    const xs_layer_desc *D = xs_layer(m->xs, (int)(L - m->layers));
+    const size_t rb = xs_rec_bytes(D), st = g->stride;
+
+    memcpy(gpu_map(g->hx), b->xn, sizeof(float) * (size_t)n * E);
+    memcpy(gpu_map(g->hidx), b->slot_tok, sizeof(int) * (size_t)n_slots);
+    memcpy(gpu_map(g->hslot), b->slot_of, sizeof(int) * (size_t)n * nu);
+    float *hw = (float *)gpu_map(g->hw);
+    memcpy(hw, b->wsel, sizeof(float) * (size_t)n * nu);
+    /* peso 0: l'esperto lo somma la CPU */
+    for (int i = 0; i < n * nu; i++) if (on_cpu[b->sel[i]]) hw[i] = 0.0f;
+    gpu_begin();
+    gpu_set_auto_barrier(0);
+    gpu_copy(g->dx, 0, g->hx, 0, sizeof(float) * (size_t)n * E);
+    gpu_copy(g->didx, 0, g->hidx, 0, sizeof(int) * (size_t)n_slots);
+    gpu_copy(g->dslot, 0, g->hslot, 0, sizeof(int) * (size_t)n * nu);
+    gpu_copy(g->dw, 0, g->hw, 0, sizeof(float) * (size_t)n * nu);
+    gpu_barrier();
+    gpu_set_auto_barrier(1);
+    gpu_quantize_rows(g->dx, E, E, n_slots, g->didx, g->xq, g->xd);
+    gpu_submit();
+
+    for (int c0 = 0, ch = 0; c0 < na; c0 += MG_CHUNK, ch++) {
+        const int nk = na - c0 < MG_CHUNK ? na - c0 : MG_CHUNK, s = ch & 1;
+        /* appoggio s libero (la sua copia precedente e' finita), poi i pesi del gruppo */
+        /* finche' il buffer di appoggio non e' libero, la CPU fa la sua parte */
+        while (!gpu_upload_done(g->up[s]) && cpu_task(cpu_ctx)) {}
+        double tw = l2e_time();
+        gpu_wait_upload(g->up[s]);
+        double tc = l2e_time();
+        m->timing.sub[P_GPU_WAITUP] += tc - tw;
+        uint8_t *dst = (uint8_t *)gpu_map(g->wst[s]);
+        int k;
+        #pragma omp parallel for
+        for (k = 0; k < nk; k++) memcpy(dst + (size_t)k * st, rec[ids[c0 + k]], rb);
+        m->timing.sub[P_GPU_STAGE] += l2e_time() - tc;
+        /* la copia aspetta che la GPU abbia finito il gruppo che usava lo stesso buffer */
+        g->up[s] = gpu_upload(g->wdev[s], 0, g->wst[s], 0, (size_t)(nk - 1) * st + rb, g->comp[s]);
+
+        gpu_begin();
+        gpu_after_upload(g->up[s]);
+        gpu_set_auto_barrier(0);   /* esperti diversi: prodotti indipendenti */
+        for (k = 0; k < nk; k++) {
+            const int e = ids[c0 + k];
+            const size_t o = (size_t)k * st;
+            gpu_matmul_q8(D->type[XS_GATE], g->wdev[s], o + D->part_off[XS_GATE], D->row_bytes[XS_GATE], ff, E,
+                          g->xq, g->xd, offset[e], count[e], g->gu, (size_t)offset[e] * 2 * ff, 2 * (size_t)ff);
+            gpu_matmul_q8(D->type[XS_UP], g->wdev[s], o + D->part_off[XS_UP], D->row_bytes[XS_UP], ff, E,
+                          g->xq, g->xd, offset[e], count[e], g->gu, (size_t)offset[e] * 2 * ff + ff, 2 * (size_t)ff);
+        }
+        gpu_barrier();
+        gpu_set_auto_barrier(1);
+        const int first = ids[c0], last = ids[c0 + nk - 1];
+        const int slot0 = offset[first], slot1 = offset[last] + count[last];
+        gpu_swiglu_quantize(g->gu, ff, slot0, slot1 - slot0, g->hq, g->hd);
+        gpu_set_auto_barrier(0);
+        for (k = 0; k < nk; k++) {
+            const int e = ids[c0 + k];
+            const size_t o = (size_t)k * st;
+            gpu_matmul_q8(D->type[XS_DOWN], g->wdev[s], o + D->part_off[XS_DOWN], D->row_bytes[XS_DOWN], E, ff,
+                          g->hq, g->hd, offset[e], count[e], g->d, (size_t)offset[e] * E, (size_t)E);
+        }
+        gpu_barrier();
+        gpu_set_auto_barrier(1);
+        g->comp[s] = gpu_submit();
+    }
+
+    gpu_begin();
+    gpu_moe_combine(g->d, E, g->dslot, g->dw, n, nu, g->dout);
+    gpu_copy(g->hout, 0, g->dout, 0, sizeof(float) * (size_t)n * E);
+    return gpu_submit();
+}
+
+/*
+ * Proiezioni con la stessa X (n token da K float): pesi dal GGUF base (in RAM)
+ * copiati sulla GPU, X quantizzata in int8, un prodotto per peso, uscite
+ * riportate in RAM. -1 se non si puo' (tipo non gestito, troppo grande): allora
+ * il chiamante usa la CPU.
+ */
+static int gpu_proj(model *m, const float *x, int n, int K, const gproj *P, int np) {
+    struct moe_gpu *g = m->gpu;
+    const double t_start = l2e_time();
+    static int off = -1;   /* L2E_GPU_PROJ=0: proiezioni del mixer sulla CPU (per confronto) */
+    if (off < 0) off = getenv("L2E_GPU_PROJ") && atoi(getenv("L2E_GPU_PROJ")) == 0;
+    if (!g || off || n < m->gpu_min_batch || exact_mode() || (size_t)K > g->max_in || K % 32) return -1;
+    size_t wbytes = 0, outs = 0, woff[8], yoff[8];
+    if (np > 8) return -1;
+    for (int i = 0; i < np; i++) {
+        const gguf_tensor *W = P[i].W;
+        if (!gpu_type_ok(W->type) || W->ne[0] != K) return -1;
+        woff[i] = wbytes;
+        wbytes += (W->row_bytes * (size_t)W->ne[1] + 255) & ~(size_t)255;
+        yoff[i] = outs;
+        outs += (size_t)n * W->ne[1];
+    }
+    if (wbytes > MG_CHUNK * g->stride || outs > (size_t)n * g->max_out) return -1;
+
+    /* pesi nel buffer di appoggio 0 (libero: tutto il lavoro precedente e' finito) */
+    gpu_wait_upload(g->up[0]);
+    uint8_t *dst = (uint8_t *)gpu_map(g->wst[0]);
+    enum { PIECE = 1 << 22 };
+    for (int i = 0; i < np; i++) {
+        const gguf_tensor *W = P[i].W;
+        const size_t nb = W->row_bytes * (size_t)W->ne[1];
+        const int npc = (int)((nb + PIECE - 1) / PIECE);
+        int k;
+        #pragma omp parallel for
+        for (k = 0; k < npc; k++) {
+            const size_t o = (size_t)k * PIECE, len = nb - o < PIECE ? nb - o : PIECE;
+            memcpy(dst + woff[i] + o, W->data + o, len);
+        }
+    }
+    memcpy(gpu_map(g->hx), x, sizeof(float) * (size_t)n * K);
+    g->up[0] = gpu_upload(g->wdev[0], 0, g->wst[0], 0, wbytes, g->comp[0]);
+
+    gpu_begin();
+    gpu_after_upload(g->up[0]);
+    gpu_copy(g->dx, 0, g->hx, 0, sizeof(float) * (size_t)n * K);
+    gpu_quantize_x(g->dx, 0, (size_t)K, K, n, g->xq, g->xd);
+    gpu_set_auto_barrier(0);
+    for (int i = 0; i < np; i++) {
+        const gguf_tensor *W = P[i].W;
+        gpu_matmul_q8(W->type, g->wdev[0], woff[i], W->row_bytes, (int)W->ne[1], K, g->xq, g->xd, 0, n,
+                      g->d, yoff[i], (size_t)W->ne[1]);
+    }
+    gpu_barrier();
+    gpu_set_auto_barrier(1);
+    gpu_copy(g->hy, 0, g->d, 0, sizeof(float) * outs);
+    g->comp[0] = gpu_submit();
+    gpu_wait(g->comp[0]);
+
+    const float *hy = (const float *)gpu_map(g->hy);
+    for (int i = 0; i < np; i++) {
+        const int rows = (int)P[i].W->ne[1];
+        int t;
+        #pragma omp parallel for if (n > 16)
+        for (t = 0; t < n; t++)
+            memcpy(P[i].y + (size_t)t * P[i].y_stride, hy + yoff[i] + (size_t)t * rows, sizeof(float) * rows);
+    }
+    m->timing.sub[P_GPU_PROJ] += l2e_time() - t_start;
+    return 0;
+}
+
+/*
+ * Esperti calcolati dalla CPU mentre la GPU fa gli altri, a piccoli compiti
+ * (gruppi di esperti) da eseguire nelle attese del PCIe:
+ *   0 .. ng-1: gate/up di un gruppo (il primo raccoglie anche gli ingressi)
+ *   ng:        silu(gate) * up e quantizzazione
+ *   ng+1 .. 2ng: down di un gruppo
+ *   2ng+1:     esperto condiviso (attivazione + down)
+ */
+enum { CPU_GROUP = 8 };
+typedef struct {
+    model *m;
+    const layer_weights *L;
+    const xs_layer_desc *D;
+    const uint8_t *const *rec;
+    const int *offset, *count;
+    int ids[1024], ne;       /* esperti della CPU */
+    int n, ng, next;
+    double t_kind[4];        /* tempo per tipo di compito: gate/up, attivazione, down, condiviso */
+    int tokens;              /* token-esperto della CPU */
+} cpu_part;
+
+static int cpu_part_task(void *ctx) {
+    cpu_part *P = (cpu_part *)ctx;
+    model *m = P->m;
+    model_buffers *b = m->b;
+    const model_config *c = &m->c;
+    const int E = c->n_embd, ff = c->expert_ff, sff = c->shexp_ff, bpr = b->bpr, ng = P->ng;
+    const int i = P->next;
+    if (i > 2 * ng + 1) return 0;
+    P->next++;
+    const double t0 = l2e_time();
+    const int kind = i < ng ? 0 : i == ng ? 1 : i <= 2 * ng ? 2 : 3;
+    static mm_job jobs[2 * CPU_GROUP];
+    int nj = 0;
+    if (i < ng || (i > ng && i <= 2 * ng)) {
+        const int down = i > ng, g0 = (down ? i - ng - 1 : i) * CPU_GROUP;
+        const int g1 = g0 + CPU_GROUP < P->ne ? g0 + CPU_GROUP : P->ne;
+        if (i == 0) {
+            /* ingressi raccolti per esperto (Q8_K), solo per gli slot della CPU */
+            int k;
+            #pragma omp parallel for schedule(dynamic)
+            for (k = 0; k < P->ne; k++) {
+                const int e = P->ids[k];
+                for (int sl = P->offset[e]; sl < P->offset[e] + P->count[e]; sl++)
+                    memcpy(b->xe + (size_t)sl * bpr, b->xq + (size_t)b->slot_tok[sl] * bpr, sizeof(block_q8_K) * bpr);
+            }
+        }
+        for (int k = g0; k < g1; k++) {
+            const int e = P->ids[k];
+            const size_t o = (size_t)P->offset[e];
+            if (!down) {
+                jobs[nj++] = job_xs(P->D, XS_GATE, P->rec[e], P->count[e], b->xe + o * bpr, b->xef + o * E, E, b->g + o * ff, ff);
+                jobs[nj++] = job_xs(P->D, XS_UP,   P->rec[e], P->count[e], b->xe + o * bpr, b->xef + o * E, E, b->u + o * ff, ff);
+            } else {
+                jobs[nj++] = job_xs(P->D, XS_DOWN, P->rec[e], P->count[e], b->hq + o * (ff / QK_K), b->g + o * ff, ff, b->d + o * E, E);
+            }
+        }
+        if (nj) run_jobs(jobs, nj);
+    } else if (i == ng) {
+        int k;
+        #pragma omp parallel for schedule(dynamic)
+        for (k = 0; k < P->ne; k++) {
+            const int e = P->ids[k];
+            for (int sl = P->offset[e]; sl < P->offset[e] + P->count[e]; sl++) {
+                float *g = b->g + (size_t)sl * ff;
+                const float *u = b->u + (size_t)sl * ff;
+                for (int j = 0; j < ff; j++) g[j] = silu(g[j]) * u[j];
+                quantize_row_q8_K(g, b->hq + (size_t)sl * (ff / QK_K), ff);
+            }
+        }
+    } else {
+        int t;
+        #pragma omp parallel for if (P->n > 4)
+        for (t = 0; t < P->n; t++) {
+            float *g = b->sg + (size_t)t * sff;
+            const float *u = b->su + (size_t)t * sff;
+            for (int j = 0; j < sff; j++) g[j] = silu(g[j]) * u[j];
+            quantize_row_q8_K(g, b->shq + (size_t)t * (sff / QK_K), sff);
+        }
+        mm_job js = job(P->L->down_shexp, -1, P->n, b->shq, b->sg, sff, b->sd, E);
+        run_jobs(&js, 1);
+    }
+    P->t_kind[kind] += l2e_time() - t0;
+    return 1;
+}
+
+/*
+ * Diagnostica (L2E_MOE_CHECK=1): per 4 token del blocco ricalcola la somma
+ * degli esperti in double con pesi dequantizzati e attivazioni float, e la
+ * confronta con quella del motore (out - parte condivisa).
+ */
+static void moe_check(model *m, const layer_weights *L, int n, const uint8_t *const *rec, const xs_layer_desc *D,
+                      const char *what) {
+    const model_config *c = &m->c;
+    model_buffers *b = m->b;
+    const int E = c->n_embd, ff = c->expert_ff, nu = c->n_expert_used;
+    static double num_tot[2], den_tot[2];
+    const int wi = what[0] == 'G';
+    double num = 0, den = 0;
+    float *row = (float *)malloc(sizeof(float) * (E > ff ? E : ff));
+    double *h = (double *)malloc(sizeof(double) * ff), *ref = (double *)malloc(sizeof(double) * E);
+    for (int k = 0; k < 4; k++) {
+        const int t = (int)((long long)n * k / 4 + n / 8);
+        const float *x = b->xn + (size_t)t * E;
+        for (int i = 0; i < E; i++) ref[i] = 0;
+        for (int s2 = 0; s2 < nu; s2++) {
+            const int e = b->sel[t * nu + s2];
+            const double w = b->wsel[t * nu + s2];
+            const uint8_t *r0 = rec[e];
+            for (int r = 0; r < ff; r++) {
+                double g = 0, u = 0;
+                dequantize_row(D->type[XS_GATE], r0 + D->part_off[XS_GATE] + (size_t)r * D->row_bytes[XS_GATE], row, E);
+                for (int i = 0; i < E; i++) g += (double)row[i] * x[i];
+                dequantize_row(D->type[XS_UP], r0 + D->part_off[XS_UP] + (size_t)r * D->row_bytes[XS_UP], row, E);
+                for (int i = 0; i < E; i++) u += (double)row[i] * x[i];
+                h[r] = g / (1.0 + exp(-g)) * u;
+            }
+            for (int r = 0; r < E; r++) {
+                dequantize_row(D->type[XS_DOWN], r0 + D->part_off[XS_DOWN] + (size_t)r * D->row_bytes[XS_DOWN], row, ff);
+                double v = 0;
+                for (int i = 0; i < ff; i++) v += (double)row[i] * h[i];
+                ref[r] += w * v;
+            }
+        }
+        const float sgate = sigmoidf(vec_dot_f32(E, F(L->gate_inp_shexp), x));
+        for (int i = 0; i < E; i++) {
+            const double got = b->out[(size_t)t * E + i] - (double)sgate * b->sd[(size_t)t * E + i];
+            num += (got - ref[i]) * (got - ref[i]);
+            den += ref[i] * ref[i];
+        }
+    }
+    num_tot[wi] += num; den_tot[wi] += den;
+    fprintf(stderr, "[controllo MoE %s layer %d: errore relativo %.2e, media %.2e]\n", what, (int)(L - m->layers),
+            sqrt(num / den), sqrt(num_tot[wi] / den_tot[wi]));
+    free(row); free(h); free(ref);
+}
+
+static int moe_check_on(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("L2E_MOE_CHECK") ? atoi(getenv("L2E_MOE_CHECK")) : 0;
+    return v;
+}
+
 static void moe(model *m, const layer_weights *L, int n) {
     double prof_t = l2e_time();
     const model_config *c = &m->c;
@@ -847,9 +1280,10 @@ static void moe(model *m, const layer_weights *L, int n) {
     const int il_ = (int)(L - m->layers);
     const uint32_t gtype = m->xs ? xs_layer(m->xs, il_)->type[XS_GATE] : L->gate_exps->type;
     const int need_f = exact_mode() || gtype == GGML_TYPE_F32;
+    const int use_gpu = m->gpu && m->xs && n >= m->gpu_min_batch && !exact_mode();
     int sl;
     #pragma omp parallel for if (n_slots > 16)
-    for (sl = 0; sl < n_slots; sl++) {
+    for (sl = 0; sl < (use_gpu ? 0 : n_slots); sl++) {
         const int t = b->slot_tok[sl];
         memcpy(b->xe + (size_t)sl * bpr, b->xq + (size_t)t * bpr, sizeof(block_q8_K) * bpr);
         if (need_f) memcpy(b->xef + (size_t)sl * E, b->xn + (size_t)t * E, sizeof(float) * E);
@@ -871,6 +1305,86 @@ static void moe(model *m, const layer_weights *L, int n) {
            indovina quasi sempre gran parte dei suoi esperti; la lettura parte
            subito e si sovrappone al calcolo di questo layer e del prossimo mixer */
         if (il + 1 < c->n_layer) prefetch_guess(m, il + 1, n);
+    }
+
+    if (use_gpu) {
+        /* Divisione degli esperti: la GPU paga il PCIe (uguale per ogni esperto),
+           la CPU il calcolo (cresce con i token). Alla CPU vanno gli esperti con
+           meno token, fino a una quota cpu_frac del costo, adattata layer per layer
+           in modo che CPU e GPU finiscano insieme. */
+        struct moe_gpu *G = m->gpu;
+        static cpu_part P;
+        static unsigned char on_cpu[1024];
+        memset(on_cpu, 0, sizeof(on_cpu));
+        int by_cnt[1024], nb = 0;
+        for (int cnt = 1; cnt <= n; cnt++)          /* esperti in ordine di token crescenti */
+            for (int e = 0; e < ne; e++) if (count[e] == cnt) by_cnt[nb++] = e;
+        /* k esperti piu' leggeri alla CPU: si sceglie k che minimizza il piu' lento dei due */
+        int best_k = 0;
+        double best = 1e30, cpu_t = G->t_shared;
+        for (int k = 0; k <= nb; k++) {
+            if (k > 0) cpu_t += G->t_exp + G->t_tok * count[by_cnt[k - 1]];
+            const double gpu_t = G->t_gpu * (nb - k);
+            const double tt = cpu_t > gpu_t ? cpu_t : gpu_t;
+            if (tt < best) { best = tt; best_k = k; }
+        }
+        if (getenv("L2E_GPU_ALL")) best_k = 0;   /* tutti gli esperti sulla GPU (per confronto) */
+        for (int k = 0; k < best_k; k++) on_cpu[by_cnt[k]] = 1;
+        int ids[1024], na = 0;
+        P.m = m; P.L = L; P.D = D; P.rec = rec; P.offset = offset; P.count = count;
+        P.n = n; P.ne = 0; P.next = 0; P.tokens = 0;
+        memset(P.t_kind, 0, sizeof(P.t_kind));
+        for (int e = 0; e < ne; e++) {
+            if (!count[e]) continue;
+            if (on_cpu[e]) { P.ids[P.ne++] = e; P.tokens += count[e]; } else ids[na++] = e;
+        }
+        P.ng = (P.ne + CPU_GROUP - 1) / CPU_GROUP;
+        PROF(P_MOE_ROUTER);
+        const double t_start = l2e_time();
+        const uint64_t done = moe_gpu_run(m, L, n, ids, na, offset, count, rec, n_slots, on_cpu, cpu_part_task, &P);
+        PROF(P_MOE_GATEUP);
+        /* il resto della parte CPU; si annota quando la GPU finisce */
+        double t_gpu_end = 0;
+        while (cpu_part_task(&P))
+            if (!t_gpu_end && gpu_done(done)) t_gpu_end = l2e_time();
+        PROF(P_MOE_ACT);
+        gpu_wait(done);
+        if (!t_gpu_end) t_gpu_end = l2e_time();
+        PROF(P_MOE_DOWN);
+        /* aggiornamento dei ritmi (media mobile) */
+        {
+            const double a = 0.3;
+            const double tc = P.t_kind[0] + P.t_kind[1] + P.t_kind[2];
+            if (P.tokens > 0) {
+                /* il fisso per esperto resta stimato, si corregge il costo per token */
+                const double per_tok = (tc - G->t_exp * P.ne) / P.tokens;
+                if (per_tok > 0) G->t_tok = (1 - a) * G->t_tok + a * per_tok;
+            }
+            G->t_shared = (1 - a) * G->t_shared + a * P.t_kind[3];
+            /* fine della GPU vista tra un compito CPU e l'altro: precisa a meno di un compito */
+            if (na > 0) {
+                const double tg = (t_gpu_end - t_start) / na;
+                G->t_gpu = (1 - a) * G->t_gpu + a * tg;
+            }
+            if (getenv("L2E_GPU_LOG"))
+                fprintf(stderr, "[gpu layer %d: CPU %d esperti %d token %.0f ms (+condiviso %.0f), GPU %d esperti %.0f ms; per token CPU %.1f us, per esperto GPU %.2f ms]\n",
+                        il, P.ne, P.tokens, tc * 1e3, P.t_kind[3] * 1e3, na, (t_gpu_end - t_start) * 1e3,
+                        G->t_tok * 1e6, G->t_gpu * 1e3);
+        }
+        const float *ho = (const float *)gpu_map(G->hout);
+        #pragma omp parallel for if (n > 4)
+        for (t = 0; t < n; t++) {
+            float *out = b->out + (size_t)t * E;
+            const float sgate = sigmoidf(vec_dot_f32(E, F(L->gate_inp_shexp), b->xn + (size_t)t * E));
+            const float *sd = b->sd + (size_t)t * E, *h = ho + (size_t)t * E;
+            for (int i = 0; i < E; i++) out[i] = sgate * sd[i] + h[i];
+            for (int s2 = 0; s2 < nu; s2++)
+                if (on_cpu[b->sel[t * nu + s2]])
+                    axpy8(E, b->wsel[t * nu + s2], b->d + (size_t)b->slot_of[t * nu + s2] * E, out);
+        }
+        PROF(P_MOE_COMB);
+        if (moe_check_on()) moe_check(m, L, n, rec, D, "GPU");
+        return;
     }
 
     static mm_job jobs[2 * 1024 + 1];
@@ -930,6 +1444,7 @@ static void moe(model *m, const layer_weights *L, int n) {
             axpy8(E, b->wsel[t * nu + s], b->d + (size_t)b->slot_of[t * nu + s] * E, out);
     }
     PROF(P_MOE_COMB);
+    if (moe_check_on() && D && n >= 16) moe_check(m, L, n, rec, D, "CPU");
 }
 
 /* ================================================================== forward */

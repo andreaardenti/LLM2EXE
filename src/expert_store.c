@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Cache degli esperti con letture dirette dall'SSD.
  *
  * La RAM concessa (cache_bytes) e' divisa in "slot" di dimensione fissa, uno
@@ -18,7 +18,7 @@
 #include "expert_store.h"
 #include "util.h"
 
-#define MAX_IO 512
+#define MAX_IO 2048   /* letture in volo: piu' di un layer intero (512 esperti), cosi' il prefetch non si blocca */
 
 struct expert_store {
     HANDLE         h;

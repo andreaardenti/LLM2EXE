@@ -1,0 +1,51 @@
+#version 450
+// Quantizza le attivazioni X (float, un token per riga) in int8 a blocchi da 32:
+//   xq: 8 int per blocco (4 valori int8 per int), token dopo token, K/4 int per token
+//   xd: per blocco (d, d * somma dei q), con x ~= d * q
+// Un thread per blocco da 32. K multiplo di 32.
+// - use_idx: la riga r di uscita viene dal token idx[r] di X (raccolta per esperto)
+// - SWIGLU (alla compilazione): il valore e' silu(x[k]) * x[k + up_off]
+//   (righe [gate | up] dei prodotti degli esperti)
+// - le righe di uscita partono da out0
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer BufI { uint idx[]; };
+layout(std430, binding = 1) readonly buffer BufX { float x[]; };
+layout(std430, binding = 2) writeonly buffer BufQ { int xq[]; };
+layout(std430, binding = 3) writeonly buffer BufD { vec2 xd[]; };
+
+layout(push_constant) uniform PC {
+    uint x_off, x_stride;    // X: primo float, float tra un token e il successivo
+    uint K, N;               // colonne, righe
+    uint use_idx, up_off, out0;
+} pc;
+
+void main() {
+    const uint nbk = pc.K / 32, nb = nbk * pc.N;
+    for (uint b = gl_GlobalInvocationID.x; b < nb; b += gl_NumWorkGroups.x * 256) {
+        const uint n = b / nbk, kb = b % nbk;
+        const uint row = pc.use_idx != 0 ? idx[n] : n;
+        const uint xo = pc.x_off + row * pc.x_stride + kb * 32;
+        float v[32];
+        float amax = 0.0;
+        for (uint i = 0; i < 32; i++) {
+#ifdef SWIGLU
+            const float g = x[xo + i];
+            v[i] = g / (1.0 + exp(-g)) * x[xo + pc.up_off + i];
+#else
+            v[i] = x[xo + i];
+#endif
+            amax = max(amax, abs(v[i]));
+        }
+        const float d = amax / 127.0;
+        const float id = amax > 0.0 ? 127.0 / amax : 0.0;
+        int s = 0;
+        const uint ob = b + pc.out0 * nbk;
+        for (uint i = 0; i < 8; i++) {
+            int q[4];
+            for (uint j = 0; j < 4; j++) { q[j] = clamp(int(round(v[i * 4 + j] * id)), -127, 127); s += q[j]; }
+            xq[ob * 8 + i] = (q[0] & 0xFF) | ((q[1] & 0xFF) << 8) | ((q[2] & 0xFF) << 16) | (q[3] << 24);
+        }
+        xd[ob] = vec2(d, d * float(s));
+    }
+}

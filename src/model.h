@@ -42,7 +42,8 @@ typedef struct {
 
 /* sotto-fasi per il profilo dettagliato */
 enum { P_ATT_PROJ, P_ATT_CORE, P_ATT_OUT, P_DN_PROJ, P_DN_CONV, P_DN_REC, P_DN_OUT,
-       P_MOE_ROUTER, P_MOE_IO, P_MOE_GATEUP, P_MOE_ACT, P_MOE_DOWN, P_MOE_COMB, P_COUNT };
+       P_MOE_ROUTER, P_MOE_IO, P_MOE_GATEUP, P_MOE_ACT, P_MOE_DOWN, P_MOE_COMB,
+       P_GPU_STAGE, P_GPU_WAITUP, P_GPU_PROJ, P_COUNT };
 
 typedef struct {
     double t_attn, t_delta, t_moe, t_output;     /* tempi cumulati per profilo */
@@ -70,6 +71,9 @@ typedef struct {
 
     struct expert_store *xs;    /* esperti da file separato (NULL = dal GGUF in memoria) */
     int  prefetch;              /* esperti da pre-caricare per il layer successivo (0 = no) */
+
+    struct moe_gpu *gpu;        /* esperti MoE sulla GPU per i blocchi lunghi (NULL = solo CPU) */
+    int  gpu_min_batch;         /* token minimi per usare la GPU */
 } model;
 
 enum { LOGITS_NONE = 0, LOGITS_LAST = 1, LOGITS_ALL = 2 };
@@ -98,6 +102,14 @@ int    model_has_experts(const model *m);
  *              LOGITS_ALL  -> ritorna n * n_vocab float; LOGITS_NONE -> NULL.
  */
 float *model_forward_batch(model *m, const int32_t *tokens, int n, int pos0, int logits_mode);
+
+/*
+ * GPU per il prompt (Vulkan, src/gpu.h): gli esperti MoE dei blocchi di almeno
+ * min_batch token si calcolano sulla GPU; i pesi passano dalla cache in RAM
+ * alla memoria della GPU a gruppi, con la copia sovrapposta al calcolo.
+ * device -1 = automatico. 0 = ok; se fallisce il modello resta solo CPU.
+ */
+int    model_gpu_init(model *m, int device, int min_batch);
 
 /* Un solo token (generazione). */
 float *model_forward(model *m, int32_t token, int pos);

@@ -1,0 +1,26 @@
+#version 450
+// Somma pesata delle uscite degli esperti (MoE):
+//   out[t][i] = sum_s w[t*nu + s] * d[slot_of[t*nu + s]][i]
+// Un thread per 4 valori consecutivi (E multiplo di 4).
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer BufS { uint slot_of[]; };
+layout(std430, binding = 1) readonly buffer BufW { float w[]; };
+layout(std430, binding = 2) readonly buffer BufD { vec4 d[]; };
+layout(std430, binding = 3) writeonly buffer BufO { vec4 o[]; };
+
+layout(push_constant) uniform PC { uint E, n, nu; } pc;
+
+void main() {
+    const uint e4 = pc.E / 4, total = pc.n * e4;
+    for (uint i = gl_GlobalInvocationID.x; i < total; i += gl_NumWorkGroups.x * 256) {
+        const uint t = i / e4, c = i % e4;
+        vec4 acc = vec4(0.0);
+        for (uint s = 0; s < pc.nu; s++) {
+            const float ws = w[t * pc.nu + s];
+            // peso 0 = esperto calcolato dalla CPU: il suo slot qui non e' scritto
+            if (ws != 0.0) acc += ws * d[slot_of[t * pc.nu + s] * e4 + c];
+        }
+        o[i] = acc;
+    }
+}

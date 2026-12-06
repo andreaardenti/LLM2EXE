@@ -20,6 +20,7 @@ la RAM), vedi "Modello piu' grande della RAM" sotto.
 | 5 | Esperti su file separati + cache + lettura diretta da SSD | fatto |
 | 6 | Server compatibile OpenAI (per opencode) | fatto |
 | 7 | GGUF divisi in piu' file, kernel Q5_K / Q8_0, Qwen3.5-397B-A17B | fatto |
+| 8 | GPU opzionale (Vulkan) per il prompt: esperti e proiezioni | fatto (397B) |
 
 ## Risultati attuali (Ryzen 7 8700G, solo CPU)
 
@@ -138,6 +139,57 @@ piu' grandi (`-b 2048`) rileggono meno volte il file esperti.
 Un prompt di sistema da 10.000 token, come quello di opencode, richiede circa
 10 minuti la prima volta. Le richieste successive riusano il prompt gia'
 calcolato.
+
+## GPU per il prompt (fase 8, Vulkan)
+
+Opzionale: `--gpu` (con `l2e_run` e `l2e_server`) usa una scheda video
+dedicata per i blocchi di prompt da almeno 256 token (`--gpu-min N`). La
+generazione resta sulla CPU. Le GPU integrate nel processore non si usano mai:
+dividono RAM e banda con la CPU. Il motore resta solo CPU, senza errori, se:
+- non c'e' una scheda dedicata;
+- non c'e' il driver Vulkan;
+- il programma e' compilato senza Vulkan SDK.
+
+```powershell
+.\build\l2e_server.exe experts\qwen35-397b-base.gguf --experts experts\qwen35-397b.l2ex --cache 24 -b 2048 --gpu --name qwen3.5-397b
+```
+
+Come funziona (per ora serve il file esperti `--experts`):
+- **Esperti MoE.** I pesi passano dalla cache in RAM alla GPU a gruppi di 64.
+  La copia su PCIe usa la coda di trasferimento dedicata, in parallelo al
+  calcolo.
+- **Divisione CPU/GPU.** La GPU paga il PCIe, cioe' un costo fisso per esperto.
+  La CPU paga il calcolo, che cresce con i token. Alla CPU vanno gli esperti
+  con meno token; quanti, lo decide ogni layer in base ai tempi misurati, in
+  modo che CPU e GPU finiscano insieme.
+- **Proiezioni del mixer.** Le proiezioni di DeltaNet e attention (Q8_0) si
+  calcolano sulla GPU.
+- **Shader.** Il prodotto usa interi a 8 bit (`dotPacked4x8EXT`, Vulkan 1.3).
+  Le attivazioni sono quantizzate in int8 a blocchi da 32.
+- **Prerequisiti.** Serve una scheda dedicata con Vulkan 1.3, prodotto int8 e
+  timeline semaphore. Provata: GTX 1660 Super. `tests\test_gpu.exe` verifica
+  gli shader contro la CPU.
+
+Qwen3.5-397B-A17B, prompt di 2048 token (`-b 2048`), GTX 1660 Super 6 GB:
+
+| | token/s |
+|---|---|
+| Solo CPU, cache 40 GB | 16,2 |
+| `--gpu`, cache 40 GB | 28,1 |
+| `--gpu`, cache 24 GB | 45,7 |
+
+- **Cache esperti.** Con `--gpu` conviene una cache piu' piccola (24 GB su
+  64 GB di RAM). Con 40 GB Windows toglie dalla RAM parti del GGUF base, che
+  poi vengono rilette dall'SSD durante il calcolo.
+- **Precisione.** Contro un ricalcolo in double con pesi dequantizzati, la
+  somma degli esperti sulla GPU ha un errore medio dello 0,9%, contro l'1,7%
+  della CPU. La quantizzazione int8 a 32 valori e' piu' fine del Q8_K a 256.
+  La perplexity su 2 blocchi da 2048 token e' 4,41 con la GPU e 4,38 con la
+  CPU: rumore di quantizzazione, non un errore.
+- **Diagnostica.**
+  - `L2E_GPU_LOG=1` stampa la divisione CPU/GPU di ogni layer.
+  - `L2E_MOE_CHECK=1` fa il confronto in double.
+  - `L2E_GPU_PROJ=0` lascia le proiezioni sulla CPU.
 
 ## Server per opencode (fase 6)
 

@@ -1,0 +1,58 @@
+#version 450
+// Y[n][m] = sum_k W[m][k] * X[n][k]
+// W quantizzato (righe come nel GGUF), X e Y in float, un token per riga
+// (come nel motore). I pesi si dequantizzano al volo in memoria condivisa.
+// Ogni gruppo di 256 thread calcola un blocco di 64 righe x 64 token; ogni
+// thread 4 righe x 4 token. K deve essere multiplo di 32.
+#include "quant.glsl"
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer BufX { float x[]; };
+layout(std430, binding = 2) writeonly buffer BufY { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint w_off, row_bytes;   // pesi: byte di inizio, byte per riga
+    uint M, K, N;            // righe, colonne, token
+    uint x_off, x_stride;    // X: primo float, float tra un token e il successivo
+    uint y_off, y_stride;    // Y: idem
+} pc;
+
+const uint BM = 64, BN = 64, BK = 32;
+shared float Ws[BK][BM];
+shared float Xs[BK][BN];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint m0 = gl_WorkGroupID.x * BM, n0 = gl_WorkGroupID.y * BN;
+    const uint tx = t % 16, ty = t / 16;          // token, righe
+    float acc[4][4];
+    for (uint i = 0; i < 4; i++) for (uint j = 0; j < 4; j++) acc[i][j] = 0.0;
+
+    // ogni thread carica 8 valori di una riga di W e 8 di un token di X
+    const uint lr = t / 4, lk = (t % 4) * 8;
+    const uint wrow = m0 + lr, xtok = n0 + lr;
+    for (uint k = 0; k < pc.K; k += BK) {
+        float v[8];
+        if (wrow < pc.M) load8(pc.w_off + wrow * pc.row_bytes, k + lk, v);
+        else for (uint i = 0; i < 8; i++) v[i] = 0.0;
+        for (uint i = 0; i < 8; i++) Ws[lk + i][lr] = v[i];
+        const uint xo = pc.x_off + xtok * pc.x_stride + k + lk;
+        for (uint i = 0; i < 8; i++) Xs[lk + i][lr] = xtok < pc.N ? x[xo + i] : 0.0;
+        barrier();
+        for (uint kk = 0; kk < BK; kk++) {
+            float a[4], b[4];
+            for (uint i = 0; i < 4; i++) a[i] = Ws[kk][ty * 4 + i];
+            for (uint j = 0; j < 4; j++) b[j] = Xs[kk][tx * 4 + j];
+            for (uint i = 0; i < 4; i++) for (uint j = 0; j < 4; j++) acc[i][j] += a[i] * b[j];
+        }
+        barrier();
+    }
+    for (uint j = 0; j < 4; j++) {
+        const uint n = n0 + tx * 4 + j;
+        if (n >= pc.N) continue;
+        for (uint i = 0; i < 4; i++) {
+            const uint m = m0 + ty * 4 + i;
+            if (m < pc.M) y[pc.y_off + n * pc.y_stride + m] = acc[i][j];
+        }
+    }
+}

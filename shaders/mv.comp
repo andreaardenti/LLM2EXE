@@ -1,0 +1,51 @@
+#version 450
+// Matrice x vettore per la generazione (pochi token, N <= 4): conta la banda,
+// non il calcolo. Gruppo di 256 thread = 8 righe di W, 32 thread per riga;
+// a ogni giro i 32 thread coprono 256 colonne consecutive, 8 a testa, cosi'
+// pesi e X si leggono contigui. Per gli 8 valori di un thread:
+//   sum (dw*q - mw) * x = dw * sum(q*x) - mw * sum(x)
+// X si legge a vec4 (x_off e x_stride multipli di 4).
+#include "quant.glsl"
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer BufX { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer BufY { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint w_off, row_bytes;
+    uint M, K, N;
+    uint x_off, x_stride;
+    uint y_off, y_stride;
+} pc;
+
+shared float red[4][256];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x, lane = t % 32, rl = t / 32;
+    const uint m = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 8 + rl;
+    float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    if (m < pc.M) {
+        const uint rb = pc.w_off + m * pc.row_bytes;
+        for (uint k = lane * 8; k < pc.K; k += 256) {
+            const vec3 ws = scales32(rb, k);
+            const float dw = (k & 16) != 0 ? ws.y : ws.x;
+            const uvec2 v = load8q(rb, k);
+            const vec4 q0 = vec4(q_at(v, 0), q_at(v, 1), q_at(v, 2), q_at(v, 3));
+            const vec4 q1 = vec4(q_at(v, 4), q_at(v, 5), q_at(v, 6), q_at(v, 7));
+            for (uint n = 0; n < 4; n++) {
+                if (n >= pc.N) break;
+                const uint xo = (pc.x_off + n * pc.x_stride + k) / 4;
+                const vec4 x0 = x4[xo], x1 = x4[xo + 1];
+                const vec4 sx = x0 + x1;
+                acc[n] += dw * (dot(q0, x0) + dot(q1, x1)) - ws.z * (sx.x + sx.y + sx.z + sx.w);
+            }
+        }
+    }
+    for (uint n = 0; n < 4; n++) red[n][t] = acc[n];
+    barrier();
+    for (uint s = 16; s > 0; s >>= 1) {
+        if (lane < s) for (uint n = 0; n < 4; n++) red[n][t] += red[n][t + s];
+        barrier();
+    }
+    if (lane < pc.N && m < pc.M) y[pc.y_off + lane * pc.y_stride + m] = red[lane][rl * 32];
+}

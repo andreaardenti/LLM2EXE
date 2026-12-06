@@ -16,6 +16,9 @@
  *   --cache GB   RAM per la cache degli esperti (default 8; 0 = minimo)
  *   --warm       riempie subito la cache leggendo gli esperti in sequenza
  *   --prefetch K esperti del layer successivo da pre-caricare in generazione (default 8, 0 = no)
+ *   --gpu        esperti MoE dei blocchi lunghi sulla GPU (Vulkan; richiede --experts)
+ *   --gpu-device N  scheda dedicata da usare (default: la prima; le integrate non si usano)
+ *   --gpu-min N  token minimi di un blocco per usare la GPU (default 256)
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -99,7 +102,7 @@ int main(int argc, char **argv) {
     int n_gen = 64, n_ctx = 4096, threads = 8, chat = 0, topk = 10, ppl_ctx = 0, ppl_chunks = 0, batch = 64, max_prompt = 0;
     const char *dump_path = NULL, *experts_path = NULL;
     double cache_gb = 8;
-    int prefetch = 8, warm = 0;
+    int prefetch = 8, warm = 0, use_gpu = 0, gpu_dev = -1, gpu_min = 256;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "-p") && i + 1 < argc) { text = argv[++i]; len = strlen(text); }
         else if (!strcmp(argv[i], "-f") && i + 1 < argc) {
@@ -121,6 +124,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--cache") && i + 1 < argc) cache_gb = atof(argv[++i]);
         else if (!strcmp(argv[i], "--prefetch") && i + 1 < argc) prefetch = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--warm")) warm = 1;
+        else if (!strcmp(argv[i], "--gpu")) use_gpu = 1;
+        else if (!strcmp(argv[i], "--gpu-device") && i + 1 < argc) { use_gpu = 1; gpu_dev = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "--gpu-min") && i + 1 < argc) gpu_min = atoi(argv[++i]);
     }
     if (!text) { fprintf(stderr, "manca il testo (-p o -f)\n"); return 1; }
     if (topk > 64) topk = 64;
@@ -148,6 +154,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[cache riempita in %.2f s (%.1f GB/s)]\n", tw, gb / tw);
         }
     }
+    if (use_gpu && model_gpu_init(m, gpu_dev, gpu_min)) fprintf(stderr, "[GPU non disponibile: solo CPU]\n");
     fprintf(stderr, "[modello pronto in %.2f s, %d thread]\n", l2e_time() - t0, threads);
 
     if (ppl_ctx > 0) {

@@ -16,6 +16,7 @@
  *   --slots N      conversazioni tenute in memoria contemporaneamente (default 2)
  *   --name ID      nome del modello nelle risposte (default: nome del file)
  *   --experts F --cache GB --prefetch K --warm   esperti dall'SSD (vedi l2e_run)
+ *   --gpu [--gpu-device N] [--gpu-min N]         prompt lunghi sulla GPU (vedi l2e_run)
  *
  * Riuso del prompt: ogni richiesta riparte dal punto piu' lungo gia' calcolato.
  * Gli stati DeltaNet non si possono riavvolgere, quindi si salvano copie
@@ -522,7 +523,7 @@ int main(int argc, char **argv) {
     SetConsoleOutputCP(CP_UTF8);
     if (!getenv("OMP_WAIT_POLICY")) _putenv_s("OMP_WAIT_POLICY", "ACTIVE");
     const char *host = "127.0.0.1", *experts = NULL;
-    int port = 8091, threads = 16, prefetch = 8, warm = 0;
+    int port = 8091, threads = 16, prefetch = 8, warm = 0, use_gpu = 0, gpu_dev = -1, gpu_min = 256;
     double cache_gb = 8;
     S.ctx = 32768; S.batch = 512; S.n_slots = 2;
     S.name[0] = 0;
@@ -538,6 +539,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--cache") && i + 1 < argc) cache_gb = atof(argv[++i]);
         else if (!strcmp(argv[i], "--prefetch") && i + 1 < argc) prefetch = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--warm")) warm = 1;
+        else if (!strcmp(argv[i], "--gpu")) use_gpu = 1;
+        else if (!strcmp(argv[i], "--gpu-device") && i + 1 < argc) { use_gpu = 1; gpu_dev = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "--gpu-min") && i + 1 < argc) gpu_min = atoi(argv[++i]);
         else { fprintf(stderr, "opzione sconosciuta: %s\n", argv[i]); return 1; }
     }
     if (S.n_slots < 1) S.n_slots = 1;
@@ -572,6 +576,7 @@ int main(int argc, char **argv) {
         S.m->prefetch = prefetch;
         if (warm) fprintf(stderr, "[cache esperti riempita in %.1f s]\n", xs_warm(S.m->xs));
     }
+    if (use_gpu && model_gpu_init(S.m, gpu_dev, gpu_min)) fprintf(stderr, "[GPU non disponibile: solo CPU]\n");
 
     /* slot: il primo usa la memoria gia' allocata dal modello */
     const size_t kvb = model_kv_bytes(S.m), recb = model_rec_state_bytes(S.m);

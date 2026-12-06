@@ -1,0 +1,106 @@
+#version 450
+// Y[n][m] = sum_k W[m][k] * X[n][k] con prodotto int8 (dotPacked4x8EXT):
+// pesi quantizzati letti come interi (load8q) e attivazioni gia' quantizzate
+// da quantx.comp. Per ogni blocco da 32 colonne:
+//   sum (dw*q - mw) * (dx*p) = dx * dw * sum(q*p) - mw * dx * sum(p)
+// Gruppo di 256 thread (16 x 16): BM righe x BN token, ogni thread BM/16
+// righe (ty + 16 i) e BN/16 token (tx + 16 j). Dimensioni scelte alla
+// compilazione: 64x64 per molti token, 256x16 per pochi (esperti MoE).
+#extension GL_EXT_integer_dot_product : require
+#include "quant.glsl"
+
+#ifndef BM
+#define BM 64
+#define BN 64
+#endif
+const uint TM = BM / 16, TN = BN / 16;
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer BufQ { ivec2 xq[]; };   // 8 valori int8 per elemento
+layout(std430, binding = 2) readonly buffer BufD { vec2 xd[]; };
+layout(std430, binding = 3) writeonly buffer BufY { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint w_off, row_bytes;   // pesi: byte di inizio, byte per riga
+    uint M, K, N;            // righe, colonne, token
+    uint x_tok0;             // primo token in xq / xd
+    uint y_off, y_stride;    // Y: primo float, float tra un token e il successivo
+} pc;
+
+// valori int8 di un blocco da 32: due ivec4 per riga (letture da 128 bit)
+shared ivec4 Wq[2][BM];
+shared vec3  Ws[BM];
+shared ivec4 Xq[2][BN];
+shared vec2 Xd[BN];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint m0 = gl_WorkGroupID.x * BM, n0 = gl_WorkGroupID.y * BN;
+    const uint tx = t % 16, ty = t / 16;
+    float acc[TM][TN];
+    for (uint i = 0; i < TM; i++) for (uint j = 0; j < TN; j++) acc[i][j] = 0.0;
+
+    // caricamento: 4 thread per riga di W (o token di X), 8 valori ciascuno
+    const uint lr = t / 4, part = t % 4;
+    const uint nbk = pc.K / 32;
+    for (uint kb = 0; kb < nbk; kb++) {
+        const uint k = kb * 32;
+        for (uint r = lr; r < BM; r += 64) {
+            const uint wrow = m0 + r;
+            uvec2 p = uvec2(0);
+            if (wrow < pc.M) {
+                const uint wrb = pc.w_off + wrow * pc.row_bytes;
+                p = load8q(wrb, k + part * 8);
+                if (part == 0) Ws[r] = scales32(wrb, k);
+            } else if (part == 0) Ws[r] = vec3(0.0);
+            Wq[part >> 1][r][(part & 1) * 2] = int(p.x);
+            Wq[part >> 1][r][(part & 1) * 2 + 1] = int(p.y);
+        }
+        for (uint c = lr; c < BN; c += 64) {
+            const uint xtok = n0 + c;
+            ivec2 v = ivec2(0);
+            vec2 dd = vec2(0.0);
+            if (xtok < pc.N) {
+                const uint xb = (pc.x_tok0 + xtok) * nbk + kb;
+                v = xq[xb * 4 + part];
+                if (part == 0) dd = xd[xb];
+            }
+            Xq[part >> 1][c][(part & 1) * 2] = v.x;
+            Xq[part >> 1][c][(part & 1) * 2 + 1] = v.y;
+            if (part == 0) Xd[c] = dd;
+        }
+        barrier();
+        ivec4 b0[TN], b1[TN];
+        vec2 xs[TN];
+        for (uint j = 0; j < TN; j++) {
+            b0[j] = Xq[0][tx + 16 * j];
+            b1[j] = Xq[1][tx + 16 * j];
+            xs[j] = Xd[tx + 16 * j];
+        }
+        for (uint i = 0; i < TM; i++) {
+            const uint r = ty + 16 * i;
+            const ivec4 a0 = Wq[0][r], a1 = Wq[1][r];
+            const vec3 ws = Ws[r];
+            for (uint j = 0; j < TN; j++) {
+                int lo = dotPacked4x8EXT(a0.x, b0[j].x);
+                lo += dotPacked4x8EXT(a0.y, b0[j].y);
+                lo += dotPacked4x8EXT(a0.z, b0[j].z);
+                lo += dotPacked4x8EXT(a0.w, b0[j].w);
+                int hi = dotPacked4x8EXT(a1.x, b1[j].x);
+                hi += dotPacked4x8EXT(a1.y, b1[j].y);
+                hi += dotPacked4x8EXT(a1.z, b1[j].z);
+                hi += dotPacked4x8EXT(a1.w, b1[j].w);
+                acc[i][j] += xs[j].x * (ws.x * float(lo) + ws.y * float(hi)) - ws.z * xs[j].y;
+            }
+        }
+        barrier();
+    }
+    for (uint j = 0; j < TN; j++) {
+        const uint n = n0 + tx + 16 * j;
+        if (n >= pc.N) continue;
+        for (uint i = 0; i < TM; i++) {
+            const uint m = m0 + ty + 16 * i;
+            if (m < pc.M) y[pc.y_off + n * pc.y_stride + m] = acc[i][j];
+        }
+    }
+}

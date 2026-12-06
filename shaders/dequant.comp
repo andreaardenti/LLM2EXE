@@ -1,0 +1,26 @@
+#version 450
+// Dequantizza n valori (righe intere, una dietro l'altra) in float.
+// Serve per i test e per i pesi letti una volta sola.
+#include "quant.glsl"
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) writeonly buffer BufY { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint w_off;      // byte di inizio dei pesi in BufW
+    uint row_bytes;  // byte per riga
+    uint cols;       // valori per riga (multiplo di 32)
+    uint n8;         // numero di gruppi da 8 valori da produrre
+    uint y_off;      // primo float in BufY
+} pc;
+
+void main() {
+    const uint per_row = pc.cols / 8;
+    for (uint g = gl_GlobalInvocationID.x; g < pc.n8; g += gl_NumWorkGroups.x * 256) {
+        const uint row = g / per_row, k0 = (g % per_row) * 8;
+        float v[8];
+        load8(pc.w_off + row * pc.row_bytes, k0, v);
+        const uint o = pc.y_off + row * pc.cols + k0;
+        for (uint i = 0; i < 8; i++) y[o + i] = v[i];
+    }
+}
