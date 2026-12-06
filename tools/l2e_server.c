@@ -519,6 +519,7 @@ static void handle(SOCKET sock) {
 /* ================================================================ main */
 
 int main(int argc, char **argv) {
+    l2e_require_cpu();
     if (argc < 2) { fprintf(stderr, "uso: %s <modello.gguf> [--port P] [-c N] [-t N] [--experts F --cache GB]\n", argv[0]); return 1; }
     SetConsoleOutputCP(CP_UTF8);
     if (!getenv("OMP_WAIT_POLICY")) _putenv_s("OMP_WAIT_POLICY", "ACTIVE");

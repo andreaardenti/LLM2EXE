@@ -311,6 +311,7 @@ static void bench(void) {
 }
 
 int main(int argc, char **argv) {
+    l2e_require_cpu();
     int device = -1;
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--device") && i + 1 < argc) device = atoi(argv[++i]);

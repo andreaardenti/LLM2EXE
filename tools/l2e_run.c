@@ -88,6 +88,7 @@ static void print_xs(const char *what, xs_stats s, const xs_stats *prima) {
 }
 
 int main(int argc, char **argv) {
+    l2e_require_cpu();
     if (argc < 4) {
         fprintf(stderr, "uso: %s <gguf> (-p testo | -f file) [-n N] [-c N] [-t N] [--chat] [--dump FILE] [--top K]\n", argv[0]);
         return 1;

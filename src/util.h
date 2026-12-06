@@ -28,6 +28,10 @@ static inline float fp16_to_fp32(uint16_t h) {
     return f;
 }
 
+/* Il programma e' compilato per AVX2 + FMA: su una CPU senza, esce con un
+   messaggio chiaro invece di chiudersi con "istruzione non valida". */
+void l2e_require_cpu(void);
+
 /* float -> fp16 (arrotondamento al piu' vicino), usato solo nei test. */
 uint16_t fp32_to_fp16(float f);
 

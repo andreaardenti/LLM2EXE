@@ -163,6 +163,7 @@ static int write_experts(const gguf_file *f, const char *path) {
 }
 
 int main(int argc, char **argv) {
+    l2e_require_cpu();
     if (argc < 3) {
         fprintf(stderr, "uso: %s <modello.gguf> <esperti.l2ex> [--base base.gguf] [--no-experts]\n", argv[0]);
         return 1;

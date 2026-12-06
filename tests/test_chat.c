@@ -12,6 +12,7 @@
 #include <string.h>
 #include "chat.h"
 #include "json.h"
+#include "util.h"
 
 static char *slurp(const char *path, size_t *n) {
     FILE *f = fopen(path, "rb");
@@ -27,6 +28,7 @@ static char *slurp(const char *path, size_t *n) {
 }
 
 int main(int argc, char **argv) {
+    l2e_require_cpu();
     if (argc < 3) { fprintf(stderr, "uso: test_chat render|parse <file> [...]\n"); return 1; }
     char err[256];
     _setmode(_fileno(stdout), _O_BINARY);

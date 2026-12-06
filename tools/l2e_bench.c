@@ -73,6 +73,7 @@ static int is_matrix(const gguf_tensor *t) {
 }
 
 int main(int argc, char **argv) {
+    l2e_require_cpu();
     if (argc < 2) { fprintf(stderr, "uso: %s <file.gguf> [thread...]\n", argv[0]); return 1; }
     gguf_file f;
     if (gguf_open(&f, argv[1])) return 1;

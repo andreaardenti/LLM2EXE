@@ -191,6 +191,7 @@ static void test_avx512(void) {
 }
 
 int main(int argc, char **argv) {
+    l2e_require_cpu();
     test_random();
     test_avx512();
     if (argc > 1) test_real(argv[1]);

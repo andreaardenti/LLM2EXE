@@ -1,13 +1,113 @@
 # LLM2EXE
 
-Motore di inferenza in C per modelli MoE in formato GGUF, pensato per far girare
-modelli più grandi della RAM o della VRAM, caricando gli esperti dal disco solo
-quando servono.
+Motore di inferenza in C per modelli linguistici Mixture-of-Experts (MoE) in
+formato GGUF, per PC Windows senza una grande scheda video. Fa girare modelli
+piu' grandi della RAM: in memoria resta solo una parte degli esperti, e gli
+altri si leggono dall'SSD quando servono. Il caso estremo e' Qwen3.5-397B-A17B
+(227 GB) su un PC con 64 GB di RAM.
 
-Primo modello di riferimento: `Qwen3.6-35B-A3B` (architettura `qwen35moe`:
-Gated DeltaNet + attention ibrida, 256 esperti di cui 8 attivi per token).
-Modello grande provato: `Qwen3.5-397B-A17B` Q4_K_M (227 GB, piu' di tre volte
-la RAM), vedi "Modello piu' grande della RAM" sotto.
+- **Esperti dall'SSD.** I pesi degli esperti si convertono una volta in un file
+  dedicato (`.l2ex`). Il motore li tiene in una cache in RAM di dimensione
+  scelta e legge in anticipo quelli che il modello usera' (letture asincrone
+  senza buffer, ~6,5 GB/s su NVMe).
+- **Solo CPU, GPU facoltativa.** Funziona con il solo processore (AVX2, piu'
+  thread). Se c'e' una scheda video dedicata con Vulkan, `--gpu` la usa per
+  accelerare la lettura dei prompt lunghi. Le GPU integrate non si usano.
+- **Server compatibile OpenAI.** `l2e_server` espone `/v1/chat/completions`
+  con streaming, chiamate a strumenti e ragionamento, e riusa il prompt gia'
+  calcolato tra una richiesta e l'altra. Funziona con client come opencode.
+- **Verificato contro llama.cpp.** Tokenizer, template di chat, pesi e uscite
+  sono confrontati con llama.cpp (stessi token, stesse sequenze greedy,
+  perplexity equivalente).
+- **Senza dipendenze.** Un eseguibile per strumento, piu' la DLL di OpenMP di
+  Microsoft. Nessun Python o CUDA da installare per usarlo.
+
+Modelli provati: `Qwen3.6-35B-A3B` e `Qwen3.5-397B-A17B` (architettura
+`qwen35moe`: Gated DeltaNet + attention ibrida, 256 o 512 esperti di cui 8 o 10
+attivi per token). Vedi "Modello piu' grande della RAM" sotto.
+
+## Requisiti
+
+**Sistema.** Windows 10 o 11 a 64 bit.
+
+**Processore.** Una CPU x86-64 con AVX2 e FMA: Intel dal 2013 (Haswell) o AMD
+dal 2015 (Excavator, tutti i Ryzen). Su una CPU senza, i programmi escono con un
+messaggio. Piu' core e una RAM veloce contano piu' della frequenza: la
+generazione e' limitata dalla banda della memoria.
+
+**RAM.** Servono i pesi non esperti del modello, piu' la cache degli esperti
+(`--cache`, minimo due layer), piu' il contesto.
+
+| Modello | GGUF Q4 | Pesi non esperti | RAM provata | Velocita' |
+|---|---|---|---|---|
+| Qwen3.6-35B-A3B | 21,8 GB | 1,6 GB | 64 GB (cache da 1,4 a 24 GB) | 11–20 token/s |
+| Qwen3.5-397B-A17B | 227 GB | 9,8 GB | 64 GB (cache da 16 a 40 GB) | 2–2,6 token/s |
+
+Con il file esperti, il 35B dovrebbe partire anche con 16 GB di RAM e una cache
+piccola, ma piu' lento: non e' stato provato.
+
+**Disco.** Un SSD NVMe. Gli esperti mancanti dalla cache si leggono durante il
+calcolo, e su un disco lento o un HDD diventano il collo di bottiglia. Spazio:
+- il file esperti `.l2ex` occupa quanto il GGUF;
+- con `--base`, base + `.l2ex` sostituiscono il GGUF originale, che poi si puo'
+  cancellare;
+- durante la conversione servono entrambi: ~455 GB per il 397B, ~44 GB per il
+  35B.
+
+**Scheda video (facoltativa).** Una scheda dedicata NVIDIA, AMD o Intel con
+driver Vulkan 1.3 aggiornato e prodotto int8 (`shaderIntegerDotProduct`). Serve
+solo al prompt; con 6 GB di VRAM il 397B passa da 16 a 46 token/s. Senza
+scheda, o con una scheda non adatta, il motore resta sulla CPU.
+`test_gpu.exe` dice se la scheda va bene.
+
+**Modelli.** File GGUF con architettura `qwen35moe` (Qwen3.5 e Qwen3.6 MoE),
+anche divisi in piu' parti. Tipi di peso supportati: Q4_K, Q5_K, Q6_K, Q8_0,
+F16, BF16, F32 (per esempio le quantizzazioni Q4_K_M). Altre architetture
+vengono rifiutate con un messaggio. `l2e_inspect.exe modello.gguf` mostra
+architettura e tipi di un file.
+
+## Avvio rapido (release precompilata)
+
+1. Scarica `LLM2EXE-<versione>-win-x64.zip` dalla pagina Release e scompattalo
+   in una cartella. Non serve installare nulla. Se Windows SmartScreen avvisa,
+   e' perche' gli eseguibili non sono firmati.
+2. Scarica un GGUF `qwen35moe`, per esempio Qwen3.6-35B-A3B in Q4_K_M.
+3. Converti gli esperti (una volta sola):
+
+   ```powershell
+   mkdir experts
+   .\l2e_split.exe modello.gguf experts\modello.l2ex --base experts\modello-base.gguf
+   ```
+
+   Per un GGUF diviso in piu' parti si indica la prima (`...-00001-of-0000N.gguf`).
+
+4. Prova una domanda:
+
+   ```powershell
+   .\l2e_run.exe experts\modello-base.gguf --experts experts\modello.l2ex --cache 8 --chat -p "Ciao, chi sei?" -n 200
+   ```
+
+5. Avvia il server per i client OpenAI (opencode e simili):
+
+   ```powershell
+   .\l2e_server.exe experts\modello-base.gguf --experts experts\modello.l2ex --cache 8 --port 8091 -c 65536 --name qwen3.6-35b-a3b
+   ```
+
+   Aggiungi `--gpu` se hai una scheda video dedicata. Con `-t N` scegli i
+   thread: di solito conviene usare tutti i thread logici.
+
+Lo zip contiene:
+
+| File | Uso |
+|---|---|
+| `l2e_run.exe` | Generazione da riga di comando, perplexity |
+| `l2e_server.exe` | Server HTTP compatibile OpenAI |
+| `l2e_split.exe` | Crea il file esperti `.l2ex` e il GGUF base |
+| `l2e_inspect.exe` | Metadati e composizione di un GGUF |
+| `l2e_tokenize.exe` | Tokenizza un testo |
+| `l2e_bench.exe` | Banda della RAM e velocita' dei kernel |
+| `test_kernels.exe`, `test_gpu.exe` | Verificano CPU e GPU su questa macchina |
+| `vcomp140.dll` | Runtime OpenMP di Microsoft, va tenuto vicino agli exe |
 
 ## Stato
 
@@ -248,11 +348,24 @@ posizioni si dividono tra i thread. Con 10.000 token di contesto: prompt da 50
 a 95,6 token/s, generazione da 13,9 a 18,5 token/s. `L2E_ATT_REF=1` usa il
 nucleo semplice (stesse log-probabilita' a 4 decimali).
 
-## Build
-Richiede Visual Studio Build Tools 2022 (compilatore `cl`).
+## Compilare dai sorgenti
+
+Serve Visual Studio Build Tools 2022, con il carico di lavoro "Sviluppo di
+applicazioni desktop con C++" (compilatore `cl`). Il Vulkan SDK
+(https://vulkan.lunarg.com) e' facoltativo. Se c'e', `build.bat` lo trova in
+`C:\VulkanSDK` o da `VULKAN_SDK` e compila gli shader: serve solo per
+compilare, non per usare i programmi. Senza SDK si ottiene un motore solo CPU.
 
 ```powershell
-cmd /c build.bat
+.\build.bat
+```
+
+Gli eseguibili finiscono in `build\`. Per il pacchetto della release
+(compilazione con GPU, `vcomp140.dll`, licenza e README in
+`dist\LLM2EXE-<versione>-win-x64.zip`, piu' il file `.sha256`):
+
+```powershell
+.\scripts\release.bat 0.8.0
 ```
 
 ## Strumenti
@@ -296,3 +409,15 @@ Altre variabili:
 - `tools/`: inspect, dump, bench, run, tokenize, split (crea il file esperti), server
 - `tests/`: test dei kernel e del template di chat
 - `scripts/`: verifica in Python
+
+## Licenza
+
+MIT, vedi [LICENSE](LICENSE). I modelli hanno licenze proprie (Qwen3.5 e
+Qwen3.6: Apache-2.0); `vcomp140.dll` e' un componente ridistribuibile di
+Microsoft Visual C++.
+
+## Ringraziamenti
+
+Il formato GGUF, i tipi di quantizzazione e il forward pass di `qwen35moe` sono
+quelli di [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), usato come
+riferimento per tutte le verifiche. I modelli sono di Qwen (Alibaba Cloud).

@@ -10,6 +10,7 @@
 #include "util.h"
 
 int main(int argc, char **argv) {
+    l2e_require_cpu();
     if (argc < 6) { fprintf(stderr, "uso: %s <gguf> <tensore> <riga> <n> <out.bin>\n", argv[0]); return 1; }
     gguf_file f;
     if (gguf_open(&f, argv[1])) return 1;

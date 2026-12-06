@@ -6,8 +6,10 @@
 #include <stdio.h>
 #include <string.h>
 #include "gguf.h"
+#include "util.h"
 
 int main(int argc, char **argv) {
+    l2e_require_cpu();
     if (argc < 2) { fprintf(stderr, "uso: %s <file.gguf> [-v]\n", argv[0]); return 1; }
     int verbose = argc > 2 && strcmp(argv[2], "-v") == 0;
 

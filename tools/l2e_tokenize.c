@@ -27,6 +27,7 @@ static char *read_file(const char *path, size_t *len) {
 }
 
 int main(int argc, char **argv) {
+    l2e_require_cpu();
     if (argc < 4) {
         fprintf(stderr, "uso: %s <gguf> (-p testo | -f file) [--no-parse-special] [--decode] [--bench N]\n", argv[0]);
         return 1;

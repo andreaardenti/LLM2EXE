@@ -3,6 +3,24 @@
 #include <malloc.h>
 #include <math.h>
 #include "util.h"
+#include <intrin.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+void l2e_require_cpu(void) {
+    int r[4];
+    __cpuid(r, 0);
+    const int max_leaf = r[0];
+    __cpuid(r, 1);
+    const int fma = (r[2] >> 12) & 1, osxsave = (r[2] >> 27) & 1, avx = (r[2] >> 28) & 1, f16c = (r[2] >> 29) & 1;
+    int avx2 = 0;
+    if (max_leaf >= 7) { __cpuidex(r, 7, 0); avx2 = (r[1] >> 5) & 1; }
+    const int os = osxsave && (_xgetbv(0) & 6) == 6;          /* il SO salva i registri AVX */
+    if (avx && avx2 && fma && f16c && os) return;
+    fprintf(stderr, "Questa CPU non supporta AVX2/FMA, richiesti da LLM2EXE "
+                    "(Intel dal 2013 - Haswell, AMD dal 2015 - Excavator/Zen).\n");
+    exit(1);
+}
 
 double l2e_time(void) {
     static LARGE_INTEGER freq;
