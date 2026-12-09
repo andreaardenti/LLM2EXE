@@ -5,8 +5,8 @@ base_model: Qwen/Qwen3.5-397B-A17B
 base_model_relation: quantized
 pipeline_tag: text-generation
 language:
-  - it
   - en
+  - it
 tags:
   - llm2exe
   - gguf
@@ -15,120 +15,128 @@ tags:
   - qwen3.5
   - q4_k_m
   - cpu-inference
+  - ssd-offload
 ---
 
-# Qwen3.5-397B-A17B per LLM2EXE (Q4_K_M)
+# Qwen3.5-397B-A17B for LLM2EXE (Q4_K_M)
 
-Questi file servono a far girare **Qwen3.5-397B-A17B** (244 GB in Q4_K_M) su un normale
-PC Windows con **64 GB di RAM**, usando
-[LLM2EXE](https://github.com/andreaardenti/LLM2EXE). LLM2EXE e' un motore di
-inferenza in C per modelli Mixture-of-Experts che tiene in RAM solo una parte
-degli esperti e legge gli altri dall'SSD quando servono.
+These files run **Qwen3.5-397B-A17B** (244 GB in Q4_K_M) on an ordinary
+Windows PC with **64 GB of RAM**, at **2–2.6 tokens/s**, using
+[LLM2EXE](https://github.com/andreaardenti/LLM2EXE). LLM2EXE is an inference
+engine written in C for Mixture-of-Experts models: it keeps only part of the
+experts in RAM and reads the others from the SSD when they are needed.
 
-Sono gia' convertiti nel formato di LLM2EXE: non serve scaricare il GGUF
-originale ne' convertirlo con `l2e_split`. In questo modo:
-- si evitano circa 15 minuti di conversione;
-- bastano 244 GB liberi su disco invece di circa 490 (GGUF originale piu' file convertiti).
+- **Engine and instructions:** https://github.com/andreaardenti/LLM2EXE
+- **Prebuilt programs (Windows x64):** https://github.com/andreaardenti/LLM2EXE/releases
 
-- **Motore e istruzioni:** https://github.com/andreaardenti/LLM2EXE
-- **Programmi gia' compilati (Windows x64):** https://github.com/andreaardenti/LLM2EXE/releases
+> **Early-stage project.** LLM2EXE is young and under active development. It
+> has been tested on a single PC (Ryzen 7 8700G, 64 GB DDR5, NVMe SSD,
+> GTX 1660 Super). Bug reports and results from other hardware are very
+> welcome on [GitHub](https://github.com/andreaardenti/LLM2EXE/issues).
 
-## File
+![Qwen3.5-397B-A17B answering in the LLM2EXE chat page](chat-397b.png)
 
-| File | Dimensione | Contenuto |
+The files are already converted to LLM2EXE's format, so you do not need the
+original GGUF or `l2e_split`:
+- no conversion (about 15 minutes saved);
+- 244 GB of free disk space instead of about 490 (original GGUF plus converted
+  files).
+
+## Files
+
+| File | Size | Content |
 |---|---|---|
-| `qwen35-397b-base.gguf` | 10,55 GB | GGUF "base": metadati, tokenizer, template di chat e pesi non esperti (attention, DeltaNet, esperto condiviso), Q8_0 |
-| `qwen35-397b-00001-of-00006.l2ex` | 45,00 GB | esperti MoE, parte 1 di 6 |
-| `qwen35-397b-00002-of-00006.l2ex` | 45,00 GB | parte 2 |
-| `qwen35-397b-00003-of-00006.l2ex` | 45,00 GB | parte 3 |
-| `qwen35-397b-00004-of-00006.l2ex` | 45,00 GB | parte 4 |
-| `qwen35-397b-00005-of-00006.l2ex` | 45,00 GB | parte 5 |
-| `qwen35-397b-00006-of-00006.l2ex` | 8,55 GB | parte 6 |
+| `qwen35-397b-base.gguf` | 10.55 GB | "Base" GGUF: metadata, tokenizer, chat template and non-expert weights (attention, DeltaNet, shared expert), Q8_0 |
+| `qwen35-397b-00001-of-00006.l2ex` | 45.00 GB | MoE experts, part 1 of 6 |
+| `qwen35-397b-00002-of-00006.l2ex` | 45.00 GB | part 2 |
+| `qwen35-397b-00003-of-00006.l2ex` | 45.00 GB | part 3 |
+| `qwen35-397b-00004-of-00006.l2ex` | 45.00 GB | part 4 |
+| `qwen35-397b-00005-of-00006.l2ex` | 45.00 GB | part 5 |
+| `qwen35-397b-00006-of-00006.l2ex` | 8.55 GB | part 6 |
 
-Servono tutti e 7, nella stessa cartella. Il GGUF base da solo non basta: gli
-esperti sono solo nei file `.l2ex`.
+You need all 7, in the same folder. The base GGUF alone is not enough: the
+experts are only in the `.l2ex` files, and it is not usable with llama.cpp or
+other engines.
 
-**Origine.** I pesi sono quelli della quantizzazione **Q4_K_M di
-[Unsloth](https://huggingface.co/unsloth/Qwen3.5-397B-A17B-GGUF)**, con
-imatrix: esperti in Q4_K (gate, up) e Q5_K (down), il resto in Q8_0. La
-conversione con `l2e_split` copia i pesi senza modificarli, quindi i risultati
-sono gli stessi del GGUF originale.
+**Origin.** The weights are those of
+[Unsloth's Q4_K_M quantization](https://huggingface.co/unsloth/Qwen3.5-397B-A17B-GGUF)
+with imatrix: experts in Q4_K (gate, up) and Q5_K (down), everything else in
+Q8_0. `l2e_split` copies the weights without changing them, so the results are
+the same as with the original GGUF.
 
-## Requisiti
+## Requirements
 
-- **Sistema e processore:** Windows 10/11 a 64 bit, CPU con AVX2 e FMA (Intel
-  dal 2013, AMD Ryzen).
-- **RAM:** 64 GB consigliati. Il motore ne usa circa 35 GB a inizio
-  conversazione e circa 45 GB con 128k token di contesto, con `--cache 24`.
-- **Disco:** SSD **NVMe** con 244 GB liberi. Su un SSD SATA la generazione
-  scende da ~2 a ~0,2 token/s, perche' gli esperti si leggono durante il
-  calcolo.
-- **Scheda video (facoltativa):** una scheda dedicata con Vulkan 1.3 accelera
-  la lettura dei prompt (da ~16 a ~46 token/s con una GTX 1660 Super 6 GB).
+- **System and CPU:** Windows 10/11 64-bit, a CPU with AVX2 and FMA (Intel
+  since 2013, any AMD Ryzen).
+- **RAM:** 64 GB recommended. The engine uses about 35 GB at the start of a
+  conversation and about 45 GB with 128k tokens of context, with `--cache 24`.
+- **Disk:** an **NVMe** SSD with 244 GB free. On a SATA SSD generation drops
+  from ~2 to ~0.2 tokens/s, because experts are read during computation.
+- **Graphics card (optional):** a dedicated card with Vulkan 1.3 speeds up
+  prompt processing (from ~16 to ~46 tokens/s with a GTX 1660 Super 6 GB).
 
-## Scaricare
-
-```powershell
-hf download andreaardenti/Qwen3.5-397B-A17B-LLM2EXE --local-dir C:\modelli\qwen35-397b
-```
-
-(`hf` e' il programma a riga di comando di Hugging Face; in alternativa si
-scaricano i file dalla scheda "Files" di questa pagina.) Se un download si
-interrompe, si rilancia lo stesso comando e riprende da dove era rimasto. Se
-una parte e' incompleta, LLM2EXE lo segnala all'avvio dicendo quale.
-
-## Usare
-
-Con gli exe della [release di LLM2EXE](https://github.com/andreaardenti/LLM2EXE/releases)
-scompattati in una cartella:
+## Download
 
 ```powershell
-# domanda singola
-.\l2e_run.exe C:\modelli\qwen35-397b\qwen35-397b-base.gguf --experts C:\modelli\qwen35-397b\qwen35-397b-00001-of-00006.l2ex --cache 24 -t 16 --chat -p "Ciao, chi sei?" -n 200
-
-# server compatibile OpenAI (opencode, llama-swap, ...), contesto 128k, con scheda video
-.\l2e_server.exe C:\modelli\qwen35-397b\qwen35-397b-base.gguf --experts C:\modelli\qwen35-397b\qwen35-397b-00001-of-00006.l2ex --cache 24 -b 2048 -t 16 --gpu -c 131072 --port 8091 --name qwen3.5-397b
+hf download andreaardenti/Qwen3.5-397B-A17B-LLM2EXE --local-dir C:\models\qwen35-397b
 ```
 
-- A `--experts` si passa la **prima parte**: le altre si trovano da sole.
-- Aprendo `http://localhost:8091/` nel browser si ottiene una semplice pagina
-  di chat.
-- Le guide per [opencode](https://github.com/andreaardenti/LLM2EXE#usare-il-modello-con-opencode)
-  e [llama-swap](https://github.com/andreaardenti/LLM2EXE#usare-il-modello-con-llama-swap)
-  sono nel README del motore.
+(`hf` is Hugging Face's command-line tool, `pip install -U huggingface_hub`;
+you can also download the files from the "Files" tab.) If a download stops,
+run the same command again and it resumes. If a part is incomplete, LLM2EXE
+says which one at startup.
 
-## Prestazioni
+## Use
 
-Ryzen 7 8700G, 64 GB DDR5, SSD NVMe, GTX 1660 Super 6 GB, 16 thread.
+With the exes from the [LLM2EXE release](https://github.com/andreaardenti/LLM2EXE/releases)
+unzipped in a folder:
 
-| | token/s |
+```powershell
+# single question
+.\l2e_run.exe C:\models\qwen35-397b\qwen35-397b-base.gguf --experts C:\models\qwen35-397b\qwen35-397b-00001-of-00006.l2ex --cache 24 -t 16 --chat -p "Hi, who are you?" -n 200
+
+# OpenAI-compatible server (opencode, llama-swap, ...), 128k context, with a graphics card
+.\l2e_server.exe C:\models\qwen35-397b\qwen35-397b-base.gguf --experts C:\models\qwen35-397b\qwen35-397b-00001-of-00006.l2ex --cache 24 -b 2048 -t 16 --gpu -c 131072 --port 8091 --name qwen3.5-397b
+```
+
+- Pass the **first part** to `--experts`: the others are found automatically.
+- Open `http://localhost:8091/` in a browser for a simple chat page.
+- Guides for [opencode](https://github.com/andreaardenti/LLM2EXE#using-the-model-with-opencode)
+  and [llama-swap](https://github.com/andreaardenti/LLM2EXE#using-the-model-with-llama-swap)
+  are in the engine's README.
+
+## Performance
+
+Ryzen 7 8700G, 64 GB DDR5, NVMe SSD, GTX 1660 Super 6 GB, 16 threads.
+
+| | tokens/s |
 |---|---|
-| Generazione, cache esperti 16 GB | 2,1 |
-| Generazione, cache esperti 40 GB | 2,6 |
-| Prompt 2048 token, solo CPU | 16,2 |
-| Prompt 2048 token, `--gpu` e cache 24 GB | 45,7 |
-| llama.cpp sullo stesso PC (GGUF via mmap, 8 thread), generazione | 0,46 |
+| Generation, 16 GB expert cache | 2.1 |
+| Generation, 40 GB expert cache | 2.6 |
+| Prompt 2048 tokens, CPU only | 16.2 |
+| Prompt 2048 tokens, `--gpu` and 24 GB cache | 45.7 |
+| llama.cpp on the same PC (GGUF via mmap, 8 threads), generation | 0.46 |
 
-Con opencode, il primo prompt (circa 10.000 token di istruzioni) richiede circa
-5 minuti con `--gpu`. Le richieste successive riusano il prompt gia' calcolato
-e partono in pochi secondi.
+With opencode the first prompt (about 10,000 tokens of instructions) takes
+about 5 minutes with `--gpu`. Following requests reuse the computed prompt and
+start in a few seconds.
 
-## Verifiche
+## Verification
 
-- **Contro llama.cpp:** la generazione greedy da' le stesse sequenze su 5 prompt
-  su 5.
-- **Contro il GGUF originale:** con il GGUF base e il file esperti l'uscita e'
-  identica bit per bit.
-- **Divisione in parti:** le 6 parti sono state confrontate byte per byte con
-  il file esperti unico. Il motore le usa con token e log-probabilita'
-  identici.
+- **Against llama.cpp:** greedy generation gives the same sequences on 5
+  prompts out of 5.
+- **Against the original GGUF:** with the base GGUF and the expert file the
+  output is bit-for-bit identical.
+- **Split into parts:** the 6 parts were compared byte for byte with the
+  single expert file; the engine produces identical tokens and
+  log-probabilities with them.
 
-## Licenza e crediti
+## License and credits
 
-- **Modello:** [Qwen3.5-397B-A17B](https://huggingface.co/Qwen/Qwen3.5-397B-A17B)
-  di Qwen (Alibaba Cloud), licenza Apache-2.0.
-- **Quantizzazione:** Q4_K_M con imatrix di
+- **Model:** [Qwen3.5-397B-A17B](https://huggingface.co/Qwen/Qwen3.5-397B-A17B)
+  by Qwen (Alibaba Cloud), Apache-2.0 license.
+- **Quantization:** Q4_K_M with imatrix by
   [Unsloth](https://huggingface.co/unsloth/Qwen3.5-397B-A17B-GGUF).
-- **Conversione:** fatta con [LLM2EXE](https://github.com/andreaardenti/LLM2EXE)
-  (licenza MIT), che si basa su formato e tipi di quantizzazione di
+- **Conversion:** done with [LLM2EXE](https://github.com/andreaardenti/LLM2EXE)
+  (MIT license), which builds on the format and quantization types of
   [llama.cpp](https://github.com/ggml-org/llama.cpp).

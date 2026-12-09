@@ -31,6 +31,7 @@ for %%f in (l2e_run l2e_server l2e_split l2e_inspect l2e_tokenize l2e_bench test
 copy /y "%OMP%" "dist\%NAME%\" >nul || exit /b 1
 copy /y LICENSE "dist\%NAME%\" >nul || exit /b 1
 copy /y README.md "dist\%NAME%\" >nul || exit /b 1
+copy /y README.it.md "dist\%NAME%\" >nul || exit /b 1
 copy /y examples\opencode.json "dist\%NAME%\" >nul || exit /b 1
 
 if exist "dist\%NAME%.zip" del "dist\%NAME%.zip"
