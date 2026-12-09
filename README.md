@@ -4,7 +4,7 @@
 2–2.6 tokens/s — about 5x llama.cpp on the same machine.**
 
 [Italiano](README.it.md) · [Releases](https://github.com/andreaardenti/LLM2EXE/releases) ·
-[Converted 397B on Hugging Face](https://huggingface.co/andreaardenti/Qwen3.5-397B-A17B-LLM2EXE)
+[Converted 397B on Hugging Face](https://huggingface.co/andrea-ardenti/Qwen3.5-397B-A17B-LLM2EXE)
 
 > **Early-stage project.** LLM2EXE is young and under active development. It
 > has been built and tested on a single PC (Ryzen 7 8700G, 64 GB DDR5, NVMe
@@ -87,11 +87,11 @@ architecture and types.
    is because the executables are not signed.
 2. Get a model:
    - **Qwen3.5-397B-A17B, already converted:** download the 7 files from
-     [Hugging Face](https://huggingface.co/andreaardenti/Qwen3.5-397B-A17B-LLM2EXE)
+     [Hugging Face](https://huggingface.co/andrea-ardenti/Qwen3.5-397B-A17B-LLM2EXE)
      (244 GB) and skip step 3:
 
      ```powershell
-     hf download andreaardenti/Qwen3.5-397B-A17B-LLM2EXE --local-dir experts
+     hf download andrea-ardenti/Qwen3.5-397B-A17B-LLM2EXE --local-dir experts
      ```
    - **Any other `qwen35moe` GGUF**, for example Qwen3.6-35B-A3B in Q4_K_M:
      download it and convert it (step 3).
@@ -215,7 +215,7 @@ Unsloth's Q4_K_M with imatrix, 6 GGUF files, 244 GB in total, on 64 GB of RAM.
 and Q5_K (down); everything else is Q8_0.
 
 The converted files are on
-[Hugging Face](https://huggingface.co/andreaardenti/Qwen3.5-397B-A17B-LLM2EXE).
+[Hugging Face](https://huggingface.co/andrea-ardenti/Qwen3.5-397B-A17B-LLM2EXE).
 To convert it yourself:
 
 ```powershell

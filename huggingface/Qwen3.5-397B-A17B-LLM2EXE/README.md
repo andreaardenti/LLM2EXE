@@ -78,7 +78,7 @@ the same as with the original GGUF.
 ## Download
 
 ```powershell
-hf download andreaardenti/Qwen3.5-397B-A17B-LLM2EXE --local-dir C:\models\qwen35-397b
+hf download andrea-ardenti/Qwen3.5-397B-A17B-LLM2EXE --local-dir C:\models\qwen35-397b
 ```
 
 (`hf` is Hugging Face's command-line tool, `pip install -U huggingface_hub`;

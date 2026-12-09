@@ -4,7 +4,7 @@
 token/s: circa 5 volte llama.cpp sullo stesso PC.**
 
 [English](README.md) · [Release](https://github.com/andreaardenti/LLM2EXE/releases) ·
-[Il 397B gia' convertito su Hugging Face](https://huggingface.co/andreaardenti/Qwen3.5-397B-A17B-LLM2EXE)
+[Il 397B gia' convertito su Hugging Face](https://huggingface.co/andrea-ardenti/Qwen3.5-397B-A17B-LLM2EXE)
 
 > **Progetto giovane, in fase di sviluppo.** LLM2EXE e' stato costruito e
 > provato su un solo PC (Ryzen 7 8700G, 64 GB DDR5, SSD NVMe, GTX 1660 Super)
@@ -86,11 +86,11 @@ architettura e tipi di un file.
    e' perche' gli eseguibili non sono firmati.
 2. Procurati un modello:
    - **Qwen3.5-397B-A17B gia' convertito:** scarica i 7 file da
-     [Hugging Face](https://huggingface.co/andreaardenti/Qwen3.5-397B-A17B-LLM2EXE)
+     [Hugging Face](https://huggingface.co/andrea-ardenti/Qwen3.5-397B-A17B-LLM2EXE)
      (244 GB) e salta il punto 3:
 
      ```powershell
-     hf download andreaardenti/Qwen3.5-397B-A17B-LLM2EXE --local-dir experts
+     hf download andrea-ardenti/Qwen3.5-397B-A17B-LLM2EXE --local-dir experts
      ```
    - **Un altro GGUF `qwen35moe`**, per esempio Qwen3.6-35B-A3B in Q4_K_M:
      scaricalo e convertilo (punto 3).
@@ -213,7 +213,7 @@ esperti questo non succede.
 
 Q4_K_M di unsloth, 6 file GGUF da 244 GB in tutto (64 GB di RAM). I file
 gia' convertiti sono su
-[Hugging Face](https://huggingface.co/andreaardenti/Qwen3.5-397B-A17B-LLM2EXE). 60 layer,
+[Hugging Face](https://huggingface.co/andrea-ardenti/Qwen3.5-397B-A17B-LLM2EXE). 60 layer,
 512 esperti di cui 10 attivi per token. Gli esperti sono Q4_K (gate, up) e
 Q5_K (down); il resto e' Q8_0.
 
