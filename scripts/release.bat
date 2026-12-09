@@ -35,6 +35,7 @@ copy /y examples\opencode.json "dist\%NAME%\" >nul || exit /b 1
 
 if exist "dist\%NAME%.zip" del "dist\%NAME%.zip"
 powershell -NoProfile -Command "Compress-Archive -Path 'dist\%NAME%\*' -DestinationPath 'dist\%NAME%.zip'" || exit /b 1
-powershell -NoProfile -Command "(Get-FileHash 'dist\%NAME%.zip' -Algorithm SHA256).Hash.ToLower() + '  %NAME%.zip' | Set-Content -Encoding ascii 'dist\%NAME%.zip.sha256'"
+rem fine riga "\n" (non "\r\n"): cosi' il file si verifica anche con sha256sum -c
+powershell -NoProfile -Command "[IO.File]::WriteAllText('dist\%NAME%.zip.sha256', (Get-FileHash 'dist\%NAME%.zip' -Algorithm SHA256).Hash.ToLower() + '  %NAME%.zip' + [char]10)"
 echo Pronto: dist\%NAME%.zip
 type "dist\%NAME%.zip.sha256"
