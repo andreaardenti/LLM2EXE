@@ -21,7 +21,10 @@
 #define MAX_IO 2048   /* letture in volo: piu' di un layer intero (512 esperti), cosi' il prefetch non si blocca */
 
 struct expert_store {
-    HANDLE         h;
+    int            n_parts;
+    HANDLE        *h;                /* una per parte */
+    uint64_t      *p_start, *p_end;  /* tratto del file unico contenuto in ogni parte */
+    uint64_t      *p_skip;           /* byte prima dei dati nella parte (0 o XS_ALIGN) */
     xs_header      hd;
     xs_layer_desc *L;
     size_t         slot_bytes;
@@ -36,6 +39,7 @@ struct expert_store {
     uint8_t       *from_prefetch;    /* slot caricato da un prefetch e non ancora usato */
     OVERLAPPED     ov[MAX_IO];
     int            io_slot[MAX_IO];
+    int            io_part[MAX_IO];
     uint64_t       io_seq[MAX_IO], seq;  /* ordine di avvio delle letture */
     int            io_free[MAX_IO], n_io_free;
     xs_stats       st;
@@ -67,7 +71,7 @@ static void wait_io(expert_store *s, int sl) {
     const int i = s->io_of[sl];
     if (i < 0) return;
     DWORD got = 0;
-    if (!GetOverlappedResult(s->h, &s->ov[i], &got, TRUE)) die("lettura fallita");
+    if (!GetOverlappedResult(s->h[s->io_part[i]], &s->ov[i], &got, TRUE)) die("lettura fallita");
     s->io_of[sl] = -1;
     s->io_free[s->n_io_free++] = i;
 }
@@ -88,7 +92,11 @@ static void start_read(expert_store *s, int sl, int key) {
     const int i = s->io_free[--s->n_io_free];
     const int layer = key / (int)s->hd.n_expert, e = key % (int)s->hd.n_expert;
     const xs_layer_desc *D = &s->L[layer];
-    const uint64_t off = D->offset + (uint64_t)e * D->stride;
+    uint64_t off = D->offset + (uint64_t)e * D->stride;
+    int p = 0;
+    while (p + 1 < s->n_parts && off >= s->p_end[p]) p++;
+    if (off < s->p_start[p] || off + D->stride > s->p_end[p]) die("record fuori dal file esperti");
+    off = off - s->p_start[p] + s->p_skip[p];
     OVERLAPPED *o = &s->ov[i];
     HANDLE ev = o->hEvent;
     memset(o, 0, sizeof(*o));
@@ -96,9 +104,10 @@ static void start_read(expert_store *s, int sl, int key) {
     o->Offset = (DWORD)off;
     o->OffsetHigh = (DWORD)(off >> 32);
     s->io_slot[i] = sl;
+    s->io_part[i] = p;
     s->io_of[sl] = i;
     s->io_seq[i] = s->seq++;
-    if (!ReadFile(s->h, s->mem + (size_t)sl * s->slot_bytes, (DWORD)D->stride, NULL, o) &&
+    if (!ReadFile(s->h[p], s->mem + (size_t)sl * s->slot_bytes, (DWORD)D->stride, NULL, o) &&
         GetLastError() != ERROR_IO_PENDING)
         die("ReadFile");
     s->st.bytes_read += D->stride;
@@ -128,17 +137,119 @@ static int load(expert_store *s, int key) {
 
 /* ---------------------------------------------------------------- API */
 
-expert_store *xs_open(const char *path, const gguf_file *src, size_t cache_bytes) {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) { fprintf(stderr, "expert_store: impossibile aprire %s\n", path); return NULL; }
-    expert_store *s = (expert_store *)calloc(1, sizeof(expert_store));
-    if (fread(&s->hd, sizeof(s->hd), 1, fp) != 1 || memcmp(s->hd.magic, XS_MAGIC, 8) != 0) {
-        fprintf(stderr, "expert_store: %s non e' un file esperti\n", path); fclose(fp); free(s); return NULL;
+void xs_part_path(const char *path, int idx, int n, char *out, size_t out_size) {
+    const size_t len = strlen(path);
+    const char *ext = strrchr(path, '.');
+    const char *sl = strrchr(path, '\\'), *sl2 = strrchr(path, '/');
+    if (sl2 > sl) sl = sl2;
+    if (!ext || (sl && ext < sl)) ext = path + len;
+    const char *stem_end = ext;
+    /* gia' il nome di una parte: si toglie "-NNNNN-of-NNNNN" */
+    int a, b;
+    char c;
+    if (ext - path >= 15 && ext[-15] == '-' && sscanf(ext - 15, "-%5d-of-%5d%c", &a, &b, &c) >= 2 && !strncmp(ext - 9, "-of-", 4))
+        stem_end = ext - 15;
+    snprintf(out, out_size, "%.*s-%05d-of-%05d%s", (int)(stem_end - path), path, idx, n, ext);
+}
+
+uint64_t xs_total_size(const xs_header *h, const xs_layer_desc *L) {
+    uint64_t end = h->data_offset;
+    for (uint32_t il = 0; il < h->n_layer; il++) {
+        const uint64_t e = L[il].offset + L[il].stride * h->n_expert;
+        if (e > end) end = e;
     }
-    const int nl = (int)s->hd.n_layer, ne = (int)s->hd.n_expert;
-    s->L = (xs_layer_desc *)calloc((size_t)nl, sizeof(xs_layer_desc));
-    if (fread(s->L, sizeof(xs_layer_desc), (size_t)nl, fp) != (size_t)nl) { fprintf(stderr, "expert_store: file troncato\n"); exit(1); }
+    return end;
+}
+
+int xs_read_header(const char *path, xs_header *h, xs_layer_desc **L) {
+    *L = NULL;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) { fprintf(stderr, "expert_store: impossibile aprire %s\n", path); return -1; }
+    if (fread(h, sizeof(*h), 1, fp) != 1 || memcmp(h->magic, XS_MAGIC, 8) != 0) {
+        char m[8] = {0};
+        memcpy(m, h->magic, 8);
+        fclose(fp);
+        if (!memcmp(m, XS_PART_MAGIC, 8))
+            fprintf(stderr, "expert_store: %s non e' la prima parte: indica il file -00001-of-...\n", path);
+        else
+            fprintf(stderr, "expert_store: %s non e' un file esperti\n", path);
+        return -1;
+    }
+    if (h->version != XS_VERSION) {
+        fprintf(stderr, "expert_store: %s ha la versione %u del formato, questo programma legge la %d\n", path, h->version, XS_VERSION);
+        fclose(fp); return -1;
+    }
+    if (h->n_layer == 0 || h->n_layer > 1024 || h->n_expert == 0 || h->n_parts > XS_MAX_PARTS) {
+        fprintf(stderr, "expert_store: intestazione non valida in %s\n", path); fclose(fp); return -1;
+    }
+    *L = (xs_layer_desc *)calloc(h->n_layer, sizeof(xs_layer_desc));
+    if (fread(*L, sizeof(xs_layer_desc), h->n_layer, fp) != h->n_layer) {
+        fprintf(stderr, "expert_store: %s troncato\n", path); fclose(fp); free(*L); *L = NULL; return -1;
+    }
     fclose(fp);
+    return 0;
+}
+
+static uint64_t file_size(HANDLE h) {
+    LARGE_INTEGER sz;
+    return GetFileSizeEx(h, &sz) ? (uint64_t)sz.QuadPart : 0;
+}
+
+/* apre le parti (o il file unico) e controlla che coprano tutto il file */
+static int open_parts(expert_store *s, const char *path) {
+    const int n = s->hd.n_parts > 1 ? (int)s->hd.n_parts : 1;
+    const uint64_t total = xs_total_size(&s->hd, s->L);
+    s->n_parts = n;
+    s->h = (HANDLE *)malloc(sizeof(HANDLE) * n);
+    s->p_start = (uint64_t *)calloc(n, 8); s->p_end = (uint64_t *)calloc(n, 8); s->p_skip = (uint64_t *)calloc(n, 8);
+    for (int p = 0; p < n; p++) s->h[p] = INVALID_HANDLE_VALUE;
+    char name[1024];
+    for (int p = 0; p < n; p++) {
+        if (n == 1) snprintf(name, sizeof(name), "%s", path);
+        else xs_part_path(path, p + 1, n, name, sizeof(name));
+        if (p == 0 && n > 1) {
+            /* il file indicato deve essere proprio la parte 1 */
+            char first[1024];
+            xs_part_path(path, 1, n, first, sizeof(first));
+            if (_stricmp(first, path)) {
+                fprintf(stderr, "expert_store: %s e' diviso in %d parti, indica la prima: %s\n", path, n, first);
+                return -1;
+            }
+        }
+        if (p > 0) {
+            FILE *fp = fopen(name, "rb");
+            xs_part_header ph;
+            if (!fp) { fprintf(stderr, "expert_store: manca la parte %d di %d: %s\n", p + 1, n, name); return -1; }
+            const int ok = fread(&ph, sizeof(ph), 1, fp) == 1;
+            fclose(fp);
+            if (!ok || memcmp(ph.magic, XS_PART_MAGIC, 8) || ph.part != (uint32_t)(p + 1) || ph.n_parts != (uint32_t)n ||
+                ph.source_size != s->hd.source_size || ph.start != s->p_end[p - 1] || ph.end <= ph.start) {
+                fprintf(stderr, "expert_store: %s non e' la parte %d di questo file esperti\n", name, p + 1);
+                return -1;
+            }
+            s->p_start[p] = ph.start; s->p_end[p] = ph.end; s->p_skip[p] = XS_ALIGN;
+        }
+        s->h[p] = CreateFileA(name, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                              FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, NULL);
+        if (s->h[p] == INVALID_HANDLE_VALUE) { fprintf(stderr, "expert_store: impossibile aprire %s (errore %lu)\n", name, GetLastError()); return -1; }
+        const uint64_t sz = file_size(s->h[p]);
+        if (p == 0) { s->p_start[0] = 0; s->p_end[0] = sz; s->p_skip[0] = 0; }
+        else if (sz != s->p_skip[p] + (s->p_end[p] - s->p_start[p])) {
+            fprintf(stderr, "expert_store: %s ha una dimensione sbagliata (scaricamento incompleto?)\n", name); return -1;
+        }
+    }
+    if (s->p_end[n - 1] < total) {
+        fprintf(stderr, "expert_store: %s e' incompleto: %.2f GB invece di %.2f GB\n", path,
+                s->p_end[n - 1] / 1073741824.0, total / 1073741824.0);
+        return -1;
+    }
+    return 0;
+}
+
+expert_store *xs_open(const char *path, const gguf_file *src, size_t cache_bytes) {
+    expert_store *s = (expert_store *)calloc(1, sizeof(expert_store));
+    if (xs_read_header(path, &s->hd, &s->L)) { free(s); return NULL; }
+    const int nl = (int)s->hd.n_layer, ne = (int)s->hd.n_expert;
 
     /* controllo: deve venire dallo stesso GGUF (un GGUF base ricorda la
        dimensione dell'originale in l2e.source_size) */
@@ -158,9 +269,8 @@ expert_store *xs_open(const char *path, const gguf_file *src, size_t cache_bytes
             }
         }
 
-    s->h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                       FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, NULL);
-    if (s->h == INVALID_HANDLE_VALUE) die("CreateFile");
+    if (open_parts(s, path)) exit(1);
+    if (s->n_parts > 1) fprintf(stderr, "[esperti: %d parti]\n", s->n_parts);
 
     for (int il = 0; il < nl; il++) if (s->L[il].stride > s->slot_bytes) s->slot_bytes = (size_t)s->L[il].stride;
     /* minimo: due layer interi (un blocco di prompt usa quasi tutti gli esperti
@@ -205,7 +315,8 @@ void xs_close(expert_store *s) {
     if (!s) return;
     for (int sl = 0; sl < s->n_alloc; sl++) wait_io(s, sl);
     for (int i = 0; i < MAX_IO; i++) CloseHandle(s->ov[i].hEvent);
-    CloseHandle(s->h);
+    for (int p = 0; p < s->n_parts; p++) CloseHandle(s->h[p]);
+    free(s->h); free(s->p_start); free(s->p_end); free(s->p_skip);
     VirtualFree(s->mem, 0, MEM_RELEASE);
     free(s->slot_of); free(s->key_of); free(s->prev); free(s->next); free(s->io_of); free(s->pin);
     free(s->from_prefetch); free(s->L);

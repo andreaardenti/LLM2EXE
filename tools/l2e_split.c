@@ -1,5 +1,6 @@
 /*
- * l2e_split <modello.gguf> <esperti.l2ex> [--base base.gguf] [--no-experts]
+ * l2e_split <modello.gguf> <esperti.l2ex> [--base base.gguf] [--no-experts] [--part-size GB]
+ * l2e_split <esperti.l2ex> <nuovo.l2ex> --part-size GB
  *
  * Copia gli esperti MoE (ffn_gate/up/down_exps di ogni layer) in un file
  * separato, un record allineato a 4096 byte per esperto: gate, up e down di
@@ -10,6 +11,12 @@
  * originale non serve piu'. Il base ricorda la dimensione dell'originale
  * (l2e.source_size), cosi' si controlla che il .l2ex venga dallo stesso modello.
  * --no-experts salta la scrittura del .l2ex (se esiste gia').
+ * --part-size GB divide il .l2ex in parti da al massimo GB gigabyte
+ * (nuovo-00001-of-0000N.l2ex, ...), per i siti che limitano la dimensione dei
+ * file. Il motore si apre dalla prima parte e trova le altre.
+ *
+ * Con un .l2ex come primo argomento lo ricopia con un'altra divisione:
+ * --part-size GB per dividerlo, --part-size 0 per riunire le parti in un file.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -87,7 +94,99 @@ static int write_base(const gguf_file *f, const char *path) {
     return 0;
 }
 
-static int write_experts(const gguf_file *f, const char *path) {
+/* ---------------------------------------------------------------- uscita in parti */
+
+typedef struct {
+    char     path[1024];      /* nome dato dall'utente */
+    int      n, cur;          /* parti, parte aperta (0..n-1) */
+    uint64_t cut[XS_MAX_PARTS + 1];   /* inizio di ogni parte nel file unico; cut[n] = fine */
+    uint64_t source_size, written;
+    FILE    *o;
+    char     name[1024];
+} pout;
+
+/* sceglie i tagli: tra un record e l'altro, parti al massimo di limit byte (0 = file unico) */
+static int plan_parts(pout *w, const xs_header *h, const xs_layer_desc *D, uint64_t limit) {
+    const uint64_t total = xs_total_size(h, D);
+    w->n = 1; w->cut[0] = 0;
+    if (limit) {
+        if (limit < 2 * (uint64_t)XS_ALIGN + h->data_offset) { fprintf(stderr, "--part-size troppo piccolo\n"); return -1; }
+        uint64_t cs = 0;
+        for (uint32_t il = 0; il < h->n_layer; il++)
+            for (uint32_t e = 0; e < h->n_expert; e++) {
+                const uint64_t r = D[il].offset + (uint64_t)e * D[il].stride;
+                const uint64_t skip = w->n > 1 ? XS_ALIGN : 0;
+                if (r > cs && r + D[il].stride - cs + skip > limit) {
+                    if (w->n == XS_MAX_PARTS) { fprintf(stderr, "troppe parti: aumenta --part-size\n"); return -1; }
+                    w->cut[w->n++] = cs = r;
+                }
+            }
+    }
+    w->cut[w->n] = total;
+    return 0;
+}
+
+static int open_part(pout *w, int p) {
+    if (w->o && fclose(w->o)) { fprintf(stderr, "errore di scrittura su %s\n", w->name); return -1; }
+    w->o = NULL;
+    w->cur = p;
+    if (w->n == 1) snprintf(w->name, sizeof(w->name), "%s", w->path);
+    else xs_part_path(w->path, p + 1, w->n, w->name, sizeof(w->name));
+    w->o = fopen(w->name, "wb");
+    if (!w->o) { fprintf(stderr, "impossibile creare %s\n", w->name); return -1; }
+    setvbuf(w->o, NULL, _IOFBF, 1 << 24);
+    if (p > 0) {
+        static uint8_t page[XS_ALIGN];
+        xs_part_header ph;
+        memset(page, 0, sizeof(page));
+        memset(&ph, 0, sizeof(ph));
+        memcpy(ph.magic, XS_PART_MAGIC, 8);
+        ph.part = (uint32_t)p + 1; ph.n_parts = (uint32_t)w->n;
+        ph.source_size = w->source_size; ph.start = w->cut[p]; ph.end = w->cut[p + 1];
+        memcpy(page, &ph, sizeof(ph));
+        if (fwrite(page, 1, XS_ALIGN, w->o) != XS_ALIGN) { fprintf(stderr, "errore di scrittura su %s\n", w->name); return -1; }
+    }
+    return 0;
+}
+
+/* scrive n byte che nel file unico iniziano a pos (sempre all'inizio di un record o dell'intestazione) */
+static int pout_write(pout *w, uint64_t pos, const void *p, size_t n) {
+    if (w->cur + 1 < w->n && pos >= w->cut[w->cur + 1] && open_part(w, w->cur + 1)) return -1;
+    if (fwrite(p, 1, n, w->o) != n) { fprintf(stderr, "errore di scrittura su %s\n", w->name); return -1; }
+    w->written += n;
+    return 0;
+}
+
+static int pout_close(pout *w) {
+    if (w->o && fclose(w->o)) { fprintf(stderr, "errore di scrittura su %s\n", w->name); return -1; }
+    w->o = NULL;
+    return 0;
+}
+
+static int write_header(pout *w, const xs_header *h0, const xs_layer_desc *D) {
+    xs_header h = *h0;
+    h.n_parts = w->n > 1 ? (uint32_t)w->n : 0;
+    uint8_t *page = (uint8_t *)calloc(1, h.data_offset);
+    memcpy(page, &h, sizeof(h));
+    memcpy(page + sizeof(h), D, sizeof(xs_layer_desc) * (size_t)h.n_layer);
+    const int err = open_part(w, 0) || pout_write(w, 0, page, h.data_offset);
+    free(page);
+    return err ? -1 : 0;
+}
+
+static void print_parts(const pout *w) {
+    if (w->n == 1) { printf("scritto %s\n", w->path); return; }
+    for (int p = 0; p < w->n; p++) {
+        char name[1024];
+        xs_part_path(w->path, p + 1, w->n, name, sizeof(name));
+        /* in GB da 10^9 byte, come --part-size e i limiti dei siti */
+        printf("scritto %s (%.2f GB)\n", name, ((p ? XS_ALIGN : 0) + w->cut[p + 1] - w->cut[p]) / 1e9);
+    }
+}
+
+/* ---------------------------------------------------------------- dal GGUF */
+
+static int write_experts(const gguf_file *f, const char *path, uint64_t part_limit) {
     char key[128];
     char arch[64] = {0};
     gguf_get_str(f, "general.architecture", arch, sizeof(arch));
@@ -101,7 +200,7 @@ static int write_experts(const gguf_file *f, const char *path) {
     xs_header h;
     memset(&h, 0, sizeof(h));
     memcpy(h.magic, XS_MAGIC, 8);
-    h.version = 1; h.n_layer = (uint32_t)n_layer; h.n_expert = (uint32_t)n_expert;
+    h.version = XS_VERSION; h.n_layer = (uint32_t)n_layer; h.n_expert = (uint32_t)n_expert;
     h.source_size = f->total_size;
     h.data_offset = round_up(sizeof(xs_header) + sizeof(xs_layer_desc) * (uint64_t)n_layer, XS_ALIGN);
 
@@ -131,13 +230,11 @@ static int write_experts(const gguf_file *f, const char *path) {
     printf("%d layer x %d esperti, record da %.2f MB, totale %.2f GB\n", n_layer, n_expert,
            D[0].stride / 1048576.0, (off - h.data_offset) / 1073741824.0);
 
-    FILE *o = fopen(path, "wb");
-    if (!o) { fprintf(stderr, "impossibile creare %s\n", path); return -1; }
-    setvbuf(o, NULL, _IOFBF, 1 << 24);
-    uint8_t *page = (uint8_t *)calloc(1, h.data_offset);
-    memcpy(page, &h, sizeof(h));
-    memcpy(page + sizeof(h), D, sizeof(xs_layer_desc) * (size_t)n_layer);
-    fwrite(page, 1, h.data_offset, o);
+    static pout w;
+    memset(&w, 0, sizeof(w));
+    snprintf(w.path, sizeof(w.path), "%s", path);
+    w.source_size = h.source_size;
+    if (plan_parts(&w, &h, D, part_limit) || write_header(&w, &h, D)) return -1;
 
     size_t max_stride = 0;
     for (int il = 0; il < n_layer; il++) if (D[il].stride > max_stride) max_stride = D[il].stride;
@@ -151,34 +248,127 @@ static int write_experts(const gguf_file *f, const char *path) {
                 const size_t eb = t->row_bytes * t->ne[1];
                 memcpy(buf + D[il].part_off[p], t->data + (size_t)e * eb, eb);
             }
-            if (fwrite(buf, 1, D[il].stride, o) != D[il].stride) { fprintf(stderr, "errore di scrittura\n"); return -1; }
+            if (pout_write(&w, D[il].offset + (uint64_t)e * D[il].stride, buf, D[il].stride)) return -1;
         }
         printf("\rlayer %d/%d  (%.0f s)", il + 1, n_layer, l2e_time() - t0);
         fflush(stdout);
     }
-    if (fclose(o)) { fprintf(stderr, "errore di scrittura su %s\n", path); return -1; }
-    printf("\nscritto %s\n", path);
-    free(buf); free(page); free(D);
+    if (pout_close(&w)) return -1;
+    printf("\n");
+    print_parts(&w);
+    free(buf); free(D);
+    return 0;
+}
+
+/* ---------------------------------------------------------------- da un .l2ex */
+
+static int is_l2ex(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    char m[8] = {0};
+    if (!fp) return 0;
+    const int ok = fread(m, 1, 8, fp) == 8;
+    fclose(fp);
+    return ok && (!memcmp(m, XS_MAGIC, 8) || !memcmp(m, XS_PART_MAGIC, 8));
+}
+
+static int resplit(const char *in, const char *out, uint64_t part_limit) {
+    xs_header h;
+    xs_layer_desc *D;
+    if (xs_read_header(in, &h, &D)) return -1;
+    const int n_in = h.n_parts > 1 ? (int)h.n_parts : 1;
+    const uint64_t total = xs_total_size(&h, D);
+
+    static pout w;
+    memset(&w, 0, sizeof(w));
+    snprintf(w.path, sizeof(w.path), "%s", out);
+    w.source_size = h.source_size;
+    if (plan_parts(&w, &h, D, part_limit)) return -1;
+    /* non sovrascrivere l'ingresso */
+    for (int p = 0; p < w.n; p++) {
+        char o[1024];
+        if (w.n == 1) snprintf(o, sizeof(o), "%s", out); else xs_part_path(out, p + 1, w.n, o, sizeof(o));
+        for (int q = 0; q < n_in; q++) {
+            char i[1024];
+            if (n_in == 1) snprintf(i, sizeof(i), "%s", in); else xs_part_path(in, q + 1, n_in, i, sizeof(i));
+            if (!_stricmp(o, i)) { fprintf(stderr, "l'uscita %s coincide con l'ingresso\n", o); return -1; }
+        }
+    }
+    printf("%s: %d parti in ingresso, %d in uscita, %.2f GB\n", in, n_in, w.n, total / 1073741824.0);
+    if (write_header(&w, &h, D)) return -1;
+
+    /* copia dei record in ordine: un flusso continuo attraverso le parti d'ingresso */
+    size_t max_stride = 0;
+    for (uint32_t il = 0; il < h.n_layer; il++) if (D[il].stride > max_stride) max_stride = D[il].stride;
+    uint8_t *buf = (uint8_t *)malloc(max_stride);
+    FILE *fi = NULL;
+    int q = -1;
+    uint64_t q_end = 0;
+    double t0 = l2e_time();
+    for (uint32_t il = 0; il < h.n_layer; il++) {
+        for (uint32_t e = 0; e < h.n_expert; e++) {
+            const uint64_t r = D[il].offset + (uint64_t)e * D[il].stride;
+            while (!fi || r >= q_end) {   /* passa alla parte d'ingresso successiva */
+                if (fi) fclose(fi);
+                char name[1024];
+                q++;
+                if (q >= n_in) { fprintf(stderr, "ingresso incompleto\n"); return -1; }
+                if (n_in == 1) snprintf(name, sizeof(name), "%s", in); else xs_part_path(in, q + 1, n_in, name, sizeof(name));
+                fi = fopen(name, "rb");
+                if (!fi) { fprintf(stderr, "impossibile aprire %s\n", name); return -1; }
+                setvbuf(fi, NULL, _IOFBF, 1 << 24);
+                uint64_t start = 0;
+                if (q == 0) { _fseeki64(fi, 0, SEEK_END); q_end = (uint64_t)_ftelli64(fi); }
+                else {
+                    xs_part_header ph;
+                    if (fread(&ph, sizeof(ph), 1, fi) != 1 || memcmp(ph.magic, XS_PART_MAGIC, 8) || ph.part != (uint32_t)q + 1) {
+                        fprintf(stderr, "%s non e' la parte %d\n", name, q + 1); return -1;
+                    }
+                    start = ph.start; q_end = ph.end;
+                }
+                if (r < start || r >= q_end) continue;
+                _fseeki64(fi, (int64_t)(r - start + (q ? XS_ALIGN : 0)), SEEK_SET);
+            }
+            if (r + D[il].stride > q_end || fread(buf, 1, D[il].stride, fi) != D[il].stride) {
+                fprintf(stderr, "errore di lettura (layer %u, esperto %u)\n", il, e); return -1;
+            }
+            if (pout_write(&w, r, buf, D[il].stride)) return -1;
+        }
+        printf("\rlayer %u/%u  (%.0f s, %.1f GB/s)", il + 1, h.n_layer, l2e_time() - t0,
+               w.written / 1073741824.0 / (l2e_time() - t0 + 1e-9));
+        fflush(stdout);
+    }
+    if (fi) fclose(fi);
+    if (pout_close(&w)) return -1;
+    printf("\n");
+    print_parts(&w);
+    free(buf); free(D);
     return 0;
 }
 
 int main(int argc, char **argv) {
     l2e_require_cpu();
     if (argc < 3) {
-        fprintf(stderr, "uso: %s <modello.gguf> <esperti.l2ex> [--base base.gguf] [--no-experts]\n", argv[0]);
+        fprintf(stderr, "uso: %s <modello.gguf> <esperti.l2ex> [--base base.gguf] [--no-experts] [--part-size GB]\n"
+                        "     %s <esperti.l2ex> <nuovo.l2ex> --part-size GB   (0 = un file solo)\n", argv[0], argv[0]);
         return 1;
     }
     const char *base = NULL;
-    int no_experts = 0;
+    int no_experts = 0, have_size = 0;
+    uint64_t part_limit = 0;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--base") && i + 1 < argc) base = argv[++i];
         else if (!strcmp(argv[i], "--no-experts")) no_experts = 1;
+        else if (!strcmp(argv[i], "--part-size") && i + 1 < argc) { part_limit = (uint64_t)(atof(argv[++i]) * 1e9); have_size = 1; }
         else { fprintf(stderr, "opzione sconosciuta: %s\n", argv[i]); return 1; }
+    }
+    if (is_l2ex(argv[1])) {
+        if (base || no_experts || !have_size) { fprintf(stderr, "con un .l2ex in ingresso serve solo --part-size GB\n"); return 1; }
+        return resplit(argv[1], argv[2], part_limit) ? 1 : 0;
     }
     gguf_file f;
     if (gguf_open(&f, argv[1])) return 1;
     if (gguf_find_kv(&f, "l2e.source_size")) { fprintf(stderr, "%s e' gia' un GGUF base\n", argv[1]); return 1; }
-    if (!no_experts && write_experts(&f, argv[2])) return 1;
+    if (!no_experts && write_experts(&f, argv[2], part_limit)) return 1;
     if (base && write_base(&f, base)) return 1;
     gguf_close(&f);
     return 0;

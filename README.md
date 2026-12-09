@@ -212,6 +212,31 @@ Q5_K (down); il resto e' Q8_0.
 - `--no-experts` scrive solo il base, se il `.l2ex` esiste gia'.
 - Senza `--experts`, il base da' un errore chiaro invece di partire senza esperti.
 
+### File esperti in piu' parti
+
+Molti siti di download (per esempio Hugging Face) limitano la dimensione di un
+singolo file. `--part-size GB` divide il `.l2ex` in parti da al massimo GB
+gigabyte (10^9 byte), con i nomi usati anche dai GGUF divisi:
+
+```powershell
+# direttamente dal GGUF
+.\l2e_split.exe modello.gguf experts\modello.l2ex --base experts\modello-base.gguf --part-size 45
+# da un .l2ex gia' convertito (non serve il GGUF originale)
+.\l2e_split.exe experts\modello.l2ex parti\modello.l2ex --part-size 45
+# per riunire le parti in un solo file
+.\l2e_split.exe parti\modello-00001-of-00006.l2ex experts\modello.l2ex --part-size 0
+```
+
+- **Uso:** a `--experts` si passa la prima parte
+  (`modello-00001-of-0000N.l2ex`), le altre si trovano da sole nella stessa
+  cartella.
+- **Contenuto:** le parti contengono gli stessi dati del file unico, tagliati
+  tra un esperto e l'altro. Leggerle e' veloce come leggere il file unico, e
+  riunite danno un file identico byte per byte all'originale.
+- **Controlli all'avvio:** il motore verifica che ci siano tutte, che vengano
+  dallo stesso file e che nessuna sia troncata, per esempio per un download
+  interrotto. In questi casi dice quale parte manca o e' sbagliata.
+
 ### Verifiche
 
 - La dequantizzazione Q5_K e Q8_0 e' identica a quella della libreria `gguf`
@@ -306,6 +331,12 @@ API compatibile OpenAI: `GET /v1/models`, `POST /v1/chat/completions`
 (streaming SSE o risposta unica, `tools` / `tool_calls`, `reasoning_content`,
 `chat_template_kwargs.enable_thinking`, `temperature`, `top_p`, `top_k`,
 `min_p`, `presence_penalty`, `max_tokens`, `seed`, `stream_options.include_usage`).
+`GET /health` dice se il server e' pronto.
+
+Aprendo l'indirizzo del server nel browser (per esempio
+`http://localhost:8091/`) si ottiene una semplice pagina di chat. Ha lo
+streaming, un interruttore per il ragionamento e mostra tempo di attesa e
+velocita' di ogni risposta.
 
 - **Template**: quello Jinja del GGUF riscritto in C (`src/chat.c`); identico
   a llama-server su 9 casi (`scripts\compare_template.py`), compresi cicli di
@@ -515,9 +546,17 @@ bene.
 **4. Prova:**
 
 ```powershell
-curl http://localhost:8080/v1/models
-curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/json" -d '{\"model\":\"qwen3.5-397b\",\"messages\":[{\"role\":\"user\",\"content\":\"Ciao\"}],\"max_tokens\":20}'
+curl.exe http://localhost:8080/v1/models
+curl.exe http://localhost:8080/v1/chat/completions -H "Content-Type: application/json" -d '{\"model\":\"qwen3.5-397b\",\"messages\":[{\"role\":\"user\",\"content\":\"Ciao\"}],\"max_tokens\":20}'
 ```
+
+In PowerShell si scrive `curl.exe`: `curl` da solo e' un altro comando
+(`Invoke-WebRequest`). La prima richiesta carica il modello e puo' richiedere
+alcuni minuti.
+
+Si puo' provare anche dal browser: nella pagina di llama-swap
+(`http://localhost:8080/ui`), il link del modello apre la pagina di chat di
+`l2e_server` (`http://localhost:8080/upstream/qwen3.5-397b/`).
 
 **5. In opencode** serve un provider che punta a llama-swap. Se non c'e' gia',
 questo e' un `opencode.json` completo:

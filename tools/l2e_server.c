@@ -44,6 +44,7 @@
 #include "model.h"
 #include "tokenizer.h"
 #include "util.h"
+#include "l2e_chat_page.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -508,6 +509,9 @@ static void handle(SOCKET sock) {
         sb_free(&b);
     } else if (!strcmp(r.method, "GET") && !strcmp(r.path, "/health")) {
         respond(sock, 200, "application/json", "{\"status\":\"ok\"}");
+    } else if (!strcmp(r.method, "GET") && (!strcmp(r.path, "/") || !strncmp(r.path, "/?", 2) || !strcmp(r.path, "/index.html"))) {
+        /* pagina di chat: llama-swap apre la radice del server del modello */
+        respond(sock, 200, "text/html; charset=utf-8", L2E_CHAT_PAGE);
     } else if (!strcmp(r.method, "POST") && (!strcmp(r.path, "/v1/chat/completions") || !strcmp(r.path, "/chat/completions"))) {
         handle_chat(sock, &r);
     } else {
