@@ -342,11 +342,53 @@ e' il nome del modello che opencode chiedera'.
 Il server e' pronto quando scrive `[in ascolto su http://127.0.0.1:8091/v1 ...]`.
 Si puo' provare con `curl http://localhost:8091/v1/models`.
 
-**2. Configura opencode** copiando [examples/opencode.json](examples/opencode.json):
+**2. Configura opencode.** Crea un file `opencode.json` con questo contenuto:
 
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "llm2exe/qwen3.5-397b",
+  "small_model": "llm2exe/qwen3.5-397b-titoli",
+  "provider": {
+    "llm2exe": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "LLM2EXE (locale)",
+      "options": {
+        "baseURL": "http://localhost:8091/v1",
+        "apiKey": "local",
+        "timeout": 14400000,
+        "headerTimeout": 7200000,
+        "chunkTimeout": 3600000
+      },
+      "models": {
+        "qwen3.5-397b": {
+          "name": "Qwen3.5 397B-A17B (LLM2EXE)",
+          "tool_call": true,
+          "limit": { "context": 128000, "output": 16384 }
+        },
+        "qwen3.5-397b-titoli": {
+          "id": "qwen3.5-397b",
+          "name": "Qwen3.5 397B titoli (LLM2EXE)",
+          "tool_call": false,
+          "limit": { "context": 128000, "output": 256 },
+          "options": { "chat_template_kwargs": { "enable_thinking": false } }
+        }
+      }
+    }
+  }
+}
+```
+
+Per il 35B si cambia `qwen3.5-397b` in `qwen3.6-35b-a3b` (nomi dei modelli,
+`model` e `small_model`) e `context` in `65536`. Lo stesso file, con entrambi
+i modelli, e' in [examples/opencode.json](examples/opencode.json) e nello zip
+della release.
+
+Dove metterlo:
 - **solo per un progetto:** nella cartella del progetto, come `opencode.json`;
-- **per tutti i progetti:** il blocco `llm2exe` va aggiunto a `"provider"` in
-  `~/.config/opencode/opencode.json`, cioe'
+- **per tutti i progetti:** il blocco `"llm2exe"` va aggiunto dentro
+  `"provider"` nel file di configurazione globale di opencode:
+  `~/.config/opencode/opencode.json` su Linux, macOS e WSL, oppure
   `%USERPROFILE%\.config\opencode\opencode.json` su Windows.
 
 Nel file:
@@ -477,23 +519,53 @@ curl http://localhost:8080/v1/models
 curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/json" -d '{\"model\":\"qwen3.5-397b\",\"messages\":[{\"role\":\"user\",\"content\":\"Ciao\"}],\"max_tokens\":20}'
 ```
 
-**5. In opencode**, aggiungi il modello al provider che punta a llama-swap
-(`baseURL` `http://localhost:8080/v1`), con gli stessi limiti e timeout di
-[examples/opencode.json](examples/opencode.json):
+**5. In opencode** serve un provider che punta a llama-swap. Se non c'e' gia',
+questo e' un `opencode.json` completo:
 
 ```json
-"qwen3.5-397b": {
-  "name": "Qwen3.5 397B-A17B (LLM2EXE)",
-  "tool_call": true,
-  "limit": { "context": 128000, "output": 16384 }
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "llama-swap/qwen3.5-397b",
+  "small_model": "llama-swap/qwen3.5-397b-titoli",
+  "provider": {
+    "llama-swap": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "llama-swap",
+      "options": {
+        "baseURL": "http://localhost:8080/v1",
+        "apiKey": "local",
+        "timeout": 14400000,
+        "headerTimeout": 7200000,
+        "chunkTimeout": 3600000
+      },
+      "models": {
+        "qwen3.5-397b": {
+          "name": "Qwen3.5 397B-A17B (LLM2EXE)",
+          "tool_call": true,
+          "limit": { "context": 128000, "output": 16384 }
+        },
+        "qwen3.5-397b-titoli": {
+          "id": "qwen3.5-397b",
+          "name": "Qwen3.5 397B titoli (LLM2EXE)",
+          "tool_call": false,
+          "limit": { "context": 128000, "output": 256 },
+          "options": { "chat_template_kwargs": { "enable_thinking": false } }
+        }
+      }
+    }
+  }
 }
 ```
 
+Se il provider c'e' gia', basta aggiungere i due modelli sotto `"models"` e
+alzare i tre timeout come sopra: con quelli predefiniti opencode interrompe i
+prompt lunghi del 397B.
+
 Attenzione ai titoli delle sessioni: opencode li chiede a `small_model`. Se
 quello e' un altro modello di llama-swap, ogni titolo fa scaricare il 397B per
-caricare l'altro, e poi il contrario. Nei progetti in cui usi il 397B conviene
-impostare `small_model` sulla variante senza ragionamento del 397B stesso,
-come in `examples/opencode.json`.
+caricare l'altro, e poi il contrario. Per questo l'esempio usa come
+`small_model` il 397B stesso con il ragionamento spento
+(`qwen3.5-397b-titoli`).
 
 **Memoria** (Qwen3.5-397B, `--cache 24 -c 131072 --gpu`, misurata su 64 GB
 con GTX 1660 Super):
