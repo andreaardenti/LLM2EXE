@@ -411,6 +411,118 @@ Sessione reale di opencode (scrive un file e lo esegue con `bash`):
 
 `scripts\test_server.py` prova le richieste principali (anche contro llama-server).
 
+### Usare il modello con llama-swap
+
+[llama-swap](https://github.com/mostlygeek/llama-swap) avvia e chiude da solo
+i server dei modelli quando un client li chiede. Con una voce nel suo
+`config.yaml`, il 397B diventa uno dei modelli che opencode (o qualunque
+client OpenAI) puo' scegliere, senza dover avviare `l2e_server` a mano.
+`l2e_server` ha tutto quello che serve a llama-swap:
+- la porta si sceglie con `--port`, quindi accetta `${PORT}`;
+- risponde a `/health`, che llama-swap controlla per sapere quando e' pronto;
+- risponde a `/v1/models`.
+
+**1. Metti gli exe in una cartella fissa**, per esempio `C:\llm\llm2exe`,
+scompattando lo zip della release. Se compili dai sorgenti, copia gli exe da
+`build\`: mentre llama-swap tiene il server aperto, l'exe in `build\` non si
+puo' sovrascrivere e la compilazione fallisce.
+
+**2. Aggiungi il modello a `config.yaml`** di llama-swap (percorsi da
+adattare):
+
+```yaml
+models:
+  "qwen3.5-397b":
+    name: "Qwen3.5 397B-A17B (LLM2EXE)"
+    cmd: >
+      C:\llm\llm2exe\l2e_server.exe
+      D:\modelli\qwen35-397b-base.gguf
+      --experts D:\modelli\qwen35-397b.l2ex
+      --cache 24 -b 2048 -t 16 --gpu -c 131072
+      --port ${PORT} --name qwen3.5-397b
+    ttl: 0
+```
+
+- **Il nome della voce e `--name` devono coincidere:** e' il nome del modello
+  che i client chiedono.
+- **`--gpu` e' facoltativo.** Senza scheda video dedicata il server resta
+  sulla CPU.
+- **`ttl: 0`** tiene il modello caricato finche' un client non ne chiede un
+  altro.
+- **`--slots 1`** (meno RAM) va bene se usi un solo client.
+
+**3. Fallo girare da solo.** Il 397B usa gran parte della RAM, e con `--gpu`
+anche la scheda video: non puo' stare caricato insieme ad altri modelli
+grandi. Con il routing `matrix` di llama-swap, gli si da' un insieme tutto suo:
+
+```yaml
+routing:
+  router:
+    use: matrix
+    settings:
+      matrix:
+        vars:
+          l397: qwen3.5-397b
+        sets:
+          llm2exe: "l397"
+```
+
+Senza `routing`, llama-swap tiene caricato un modello alla volta, che va gia'
+bene.
+
+**4. Prova:**
+
+```powershell
+curl http://localhost:8080/v1/models
+curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/json" -d '{\"model\":\"qwen3.5-397b\",\"messages\":[{\"role\":\"user\",\"content\":\"Ciao\"}],\"max_tokens\":20}'
+```
+
+**5. In opencode**, aggiungi il modello al provider che punta a llama-swap
+(`baseURL` `http://localhost:8080/v1`), con gli stessi limiti e timeout di
+[examples/opencode.json](examples/opencode.json):
+
+```json
+"qwen3.5-397b": {
+  "name": "Qwen3.5 397B-A17B (LLM2EXE)",
+  "tool_call": true,
+  "limit": { "context": 128000, "output": 16384 }
+}
+```
+
+Attenzione ai titoli delle sessioni: opencode li chiede a `small_model`. Se
+quello e' un altro modello di llama-swap, ogni titolo fa scaricare il 397B per
+caricare l'altro, e poi il contrario. Nei progetti in cui usi il 397B conviene
+impostare `small_model` sulla variante senza ragionamento del 397B stesso,
+come in `examples/opencode.json`.
+
+**Memoria** (Qwen3.5-397B, `--cache 24 -c 131072 --gpu`, misurata su 64 GB
+con GTX 1660 Super):
+
+| Parte | RAM | Note |
+|---|---|---|
+| GGUF base (pesi non esperti) | 9,8 GB | letto via mmap, resta nella cache dei file di Windows |
+| Cache esperti | 24 GB | `--cache`, riservata all'avvio, si riempie con l'uso |
+| Contesto (K/V) | 60 KB per token per slot | 7,5 GB per slot a 131.072 token, occupati man mano che la conversazione cresce |
+| Buffer GPU e copie di stato | ~1,5 GB | |
+| **Totale** | **~35 GB a inizio conversazione, ~45 GB a contesto pieno** | |
+| VRAM | 1,5 GB | 0,6 GB attivazioni + 0,9 GB pesi in transito |
+
+Per lasciare piu' RAM agli altri programmi si puo':
+- abbassare `--cache`, ma la generazione rallenta: con 16 GB si scende da
+  2,6 a 2,1 token/s;
+- abbassare `-c`;
+- usare `--slots 1`.
+
+**Tempi.**
+- **Avvio:** il server e' pronto in circa un secondo. I pesi si leggono
+  dall'SSD alla prima richiesta, che con la cache vuota richiede alcuni
+  minuti.
+- **Velocita':** il prompt va a ~35–46 token/s con `--gpu` (~16 senza), la
+  risposta a ~2 token/s.
+- **opencode:** in una sessione reale, il prompt iniziale di 10.181 token ha
+  richiesto 293 secondi (34,8 token/s), e le richieste successive pochi
+  secondi.
+
 ### Attention su contesti lunghi
 
 Il nucleo dell'attention lavora a blocchi (stile flash attention): le 8 teste
